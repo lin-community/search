@@ -1,0 +1,136 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun BenchMakeDocs100() -> List[String] {
+	let out = List[String].WithCapacity(100)
+	var i: I64 = 0
+	for i < 100 {
+		let sb = StringBuilder.WithCapacity(96)
+		sb.Append("{\"id\":\"doc-")
+		sb.AppendI64(i)
+		sb.Append("\",\"title\":\"Search Benchmark Item ")
+		sb.AppendI64(i)
+		sb.Append("\",\"tag\":\"perf\"}")
+		out.Push(sb.Build())
+		i += 1
+	}
+	out
+}
+
+fun BenchMakeMeiliPayload100() -> String {
+	let sb = StringBuilder.WithCapacity(12000)
+	sb.Append("{\"hits\":[")
+	var i: I64 = 0
+	for i < 100 {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"id\":\"m-")
+		sb.AppendI64(i)
+		sb.Append("\",\"title\":\"Meilisearch Hit ")
+		sb.AppendI64(i)
+		sb.Append("\",\"category\":\"tech\",\"_rankingScore\":0.88}")
+		i += 1
+	}
+	sb.Append("],\"totalHits\":1000,\"processingTimeMs\":3}")
+	sb.Build()
+}
+
+fun BenchMakeEsPayload100() -> String {
+	let sb = StringBuilder.WithCapacity(14000)
+	sb.Append("{\"took\":6,\"hits\":{\"total\":{\"value\":1000,\"relation\":\"eq\"},\"hits\":[")
+	var i: I64 = 0
+	for i < 100 {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"_index\":\"items\",\"_id\":\"e-")
+		sb.AppendI64(i)
+		sb.Append("\",\"_score\":1.42,\"_source\":{\"title\":\"Elasticsearch Hit ")
+		sb.AppendI64(i)
+		sb.Append("\",\"category\":\"tech\"}}")
+		i += 1
+	}
+	sb.Append("]}}")
+	sb.Build()
+}
+
+@Bench
+fun BenchBuildMeiliQuery(b: ^testing.Bench) {
+	let queries: List[SearchQuery] = [SearchQuery{
+		query: "pure lin search"
+		limit: 20
+		offset: 0
+		filter: "lang = \"lin\""
+		sort: ["score:desc"]
+	}, SearchQuery{
+		query: "elasticsearch \"bulk\" api"
+		limit: 50
+		offset: 10
+		filter: "year >= 2024"
+		sort: ["year:desc", "title:asc"]
+	}, SearchQuery{
+		query: "meilisearch v1\nfast"
+		limit: 10
+		offset: 5
+		filter: "public = true"
+		sort: []
+	}, SearchQuery{
+		query: ""
+		limit: 100
+		offset: 0
+		filter: ""
+		sort: ["created_at:desc"]
+	}]
+	let idx = box 0
+	b.Iter(() => {
+		let q = queries[*idx & 3]
+		*idx += 1
+		match BuildMeiliQueryBody(q) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchParseMeiliHits100(b: ^testing.Bench) {
+	let payload = BenchMakeMeiliPayload100()
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match ParseMeiliSearchResponse(payload) {
+			.Ok(r) => b.Keep(r.hits.Len() + r.total)
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchBuildEsBulk100(b: ^testing.Bench) {
+	let docs = BenchMakeDocs100()
+	var approxBytes: I64 = 0
+	for d in docs {
+		approxBytes += d.Len() + 34
+	}
+	b.SetBytes(approxBytes)
+	b.Iter(() => {
+		match BuildEsBulkBody("bench_items", docs) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchParseEsHits100(b: ^testing.Bench) {
+	let payload = BenchMakeEsPayload100()
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match ParseEsSearchResponse(payload) {
+			.Ok(r) => b.Keep(r.hits.Len() + r.total)
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}

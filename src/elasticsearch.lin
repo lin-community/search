@@ -1,0 +1,214 @@
+//! Sans-IO request/response codecs for Elasticsearch / OpenSearch 8.x REST APIs.
+
+import std.json
+import std.strings
+
+/// Builds the Elasticsearch index path (`/<index>`).
+pub fun EsIndexPath(index: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	.Ok("/" + EncodePathSegment(index))
+}
+
+/// Builds the Elasticsearch bulk path (`/<index>/_bulk`).
+pub fun EsBulkPath(index: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	.Ok("/" + EncodePathSegment(index) + "/_bulk")
+}
+
+/// Builds the Elasticsearch search path (`/<index>/_search`).
+pub fun EsSearchPath(index: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	.Ok("/" + EncodePathSegment(index) + "/_search")
+}
+
+/// Builds the Elasticsearch single-document path (`/<index>/_doc/<id>`).
+pub fun EsDocumentPath(index: String, id: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	try ValidateId(id)
+	.Ok("/" + EncodePathSegment(index) + "/_doc/" + EncodePathSegment(id))
+}
+
+/// Encodes an Elasticsearch / OpenSearch `POST /<index>/_search` JSON body.
+pub fun BuildEsQueryBody(q: SearchQuery) -> String ! SearchError {
+	try ValidateQuery(q)
+	var cap = q.query.Len() + q.filter.Len() + 96
+	if q.sort.Len() > 0 {
+		cap += q.sort.Len() * 32
+	}
+	var sb = StringBuilder.WithCapacity(cap)
+	sb.Append("{\"from\":")
+	sb.AppendI64(q.offset)
+	sb.Append(",\"size\":")
+	sb.AppendI64(q.limit)
+	sb.Append(",\"query\":")
+	let hasQuery = q.query.Len() > 0
+	let hasFilter = q.filter.Len() > 0
+	if hasFilter {
+		sb.Append("{\"bool\":{\"must\":")
+		if hasQuery {
+			sb.Append("{\"multi_match\":{\"query\":")
+			AppendJsonString(var sb, q.query)
+			sb.Append("}}")
+		} else {
+			sb.Append("{\"match_all\":{}}")
+		}
+		sb.Append(",\"filter\":{\"query_string\":{\"query\":")
+		AppendJsonString(var sb, q.filter)
+		sb.Append("}}}}")
+	} else if hasQuery {
+		sb.Append("{\"multi_match\":{\"query\":")
+		AppendJsonString(var sb, q.query)
+		sb.Append("}}")
+	} else {
+		sb.Append("{\"match_all\":{}}")
+	}
+	if q.sort.Len() > 0 {
+		sb.Append(",\"sort\":[")
+		var i: I64 = 0
+		for i < q.sort.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let rawSort = q.sort[i].Trim()
+			let colon = rawSort.IndexOf(":") ?? -1
+			if colon > 0 {
+				let field = String.FromBytes(rawSort.Bytes()[0..colon]).Trim()
+				let order = String.FromBytes(rawSort.Bytes()[colon + 1..rawSort.Len()]).Trim().ToAsciiLower()
+				sb.AppendByte(b'{')
+				AppendJsonString(var sb, field)
+				sb.Append(":{\"order\":")
+				AppendJsonString(var sb, if order == "asc" { "asc" } else { "desc" })
+				sb.Append("}}")
+			} else {
+				AppendJsonString(var sb, rawSort)
+			}
+			i += 1
+		}
+		sb.AppendByte(b']')
+	}
+	sb.AppendByte(b'}')
+	.Ok(sb.Build())
+}
+
+/// Encodes an Elasticsearch / OpenSearch NDJSON `_bulk` body for indexing `docsJson`.
+pub fun BuildEsBulkBody(index: String, docsJson: List[String]) -> String ! SearchError {
+	try ValidateIndex(index)
+	var estCap: I64 = 0
+	var i: I64 = 0
+	let headerOverhead = index.Len() + 26
+	for i < docsJson.Len() {
+		estCap += headerOverhead + docsJson[i].Len() + 2
+		i += 1
+	}
+	var sb = StringBuilder.WithCapacity(estCap)
+	var actionSb = StringBuilder.WithCapacity(index.Len() + 32)
+	actionSb.Append("{\"index\":{\"_index\":")
+	AppendJsonString(var actionSb, index)
+	actionSb.Append("}}\n")
+	let actionLine = actionSb.Build()
+	i = 0
+	for i < docsJson.Len() {
+		sb.Append(actionLine)
+		try AppendSingleLineJson(var sb, docsJson[i])
+		sb.AppendByte(b'\n')
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+/// Checks an Elasticsearch `_bulk` JSON response and surfaces partial item failures.
+pub fun CheckEsBulkResponse(raw: String) -> Unit ! SearchError {
+	if raw.Trim().Len() == 0 { return .Ok(.()) }
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Elasticsearch bulk response must be a JSON object"))
+	}
+	let hasErrors = root.GetBool("errors") ?? false
+	if !hasErrors { return .Ok(.()) }
+	var reason = "one or more bulk operations failed"
+	if let .Some(items) = root.GetArr("items") {
+		var i: I64 = 0
+		for i < items.Len() {
+			let item = items[i]
+			let action = match item.Get("index") {
+				.Some(a) => .Some(a)
+				.None => {
+					match item.Get("create") {
+						.Some(a) => .Some(a)
+						.None => item.Get("update")
+					}
+				}
+			}
+			if let .Some(act) = action {
+				if let .Some(errObj) = act.Get("error") {
+					if let .Some(r) = errObj.GetStr("reason") {
+						reason = r
+						break
+					}
+				}
+			}
+			i += 1
+		}
+	}
+	.Err(SearchError.New(.Http, "Elasticsearch bulk error: " + reason))
+}
+
+/// Parses an Elasticsearch / OpenSearch `POST /<index>/_search` JSON response.
+pub fun ParseEsSearchResponse(raw: String) -> SearchResult ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response must be a JSON object"))
+	}
+	let hitsObj = match root.Get("hits") {
+		.Some(v) => v
+		.None => return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits' object"))
+	}
+	let hitsArr = match hitsObj.GetArr("hits") {
+		.Some(a) => a
+		.None => return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits.hits' array"))
+	}
+	let hits = List[SearchHit].WithCapacity(hitsArr.Len())
+	var i: I64 = 0
+	for i < hitsArr.Len() {
+		let item = hitsArr[i]
+		let id = JsonReadId(item, "_id")
+		let score = JsonReadScore(item, "_score")
+		let sourceJson = match item.Get("_source") {
+			.Some(src) => src.Stringify()
+			.None => "{}"
+		}
+		hits.Push(SearchHit{ id: id; score: score; sourceJson: sourceJson })
+		i += 1
+	}
+	let total = match hitsObj.Get("total") {
+		.Some(tv) => {
+			match tv.GetInt("value") {
+				.Some(n) => n
+				.None => tv.AsInt() ?? hits.Len()
+			}
+		}
+		.None => hits.Len()
+	}
+	let tookMs = root.GetInt("took") ?? 0
+	.Ok(SearchResult{ hits: hits; total: total; tookMs: tookMs })
+}
+
+/// Parses an Elasticsearch / OpenSearch `GET /<index>/_doc/<id>` JSON response.
+pub fun ParseEsDocResponse(raw: String, fallbackId: String) -> SearchHit ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Elasticsearch document response must be a JSON object"))
+	}
+	if let .Some(found) = root.GetBool("found") {
+		if !found {
+			return .Err(SearchError.WithStatus(.NotFound, 404, "document not found: " + fallbackId))
+		}
+	}
+	let parsedId = JsonReadId(root, "_id")
+	let id = if parsedId.Len() > 0 { parsedId } else { fallbackId }
+	let sourceJson = match root.Get("_source") {
+		.Some(src) => src.Stringify()
+		.None => "{}"
+	}
+	.Ok(SearchHit{ id: id; score: 0.0; sourceJson: sourceJson })
+}

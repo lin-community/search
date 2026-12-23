@@ -1,0 +1,59 @@
+//! Structured error types for the `search` client.
+
+/// Categories of errors produced by `search` validation, codecs, and HTTP operations.
+pub enum SearchErrorKind {
+	InvalidIndex
+	InvalidId
+	Http
+	Auth
+	NotFound
+	Parse
+	LimitExceeded
+	Timeout
+	Io
+}
+
+/// Structured error returned by `search` operations.
+pub struct SearchError {
+	pub kind: SearchErrorKind
+	pub status: I64 = 0
+	pub message: String
+}
+
+def SearchError {
+	/// Creates a new `SearchError` with `kind` and `message`.
+	pub fun New(kind: SearchErrorKind, message: String) -> SearchError {
+		SearchError{ kind: kind; status: 0; message: message }
+	}
+
+	/// Creates a new `SearchError` associated with an HTTP status code.
+	pub fun WithStatus(kind: SearchErrorKind, status: I64, message: String) -> SearchError {
+		SearchError{ kind: kind; status: status; message: message }
+	}
+
+	/// Returns the canonical name of this error's kind.
+	pub fun KindName(self) -> String {
+		match self.kind {
+			.InvalidIndex => "InvalidIndex"
+			.InvalidId => "InvalidId"
+			.Http => "Http"
+			.Auth => "Auth"
+			.NotFound => "NotFound"
+			.Parse => "Parse"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Io => "Io"
+		}
+	}
+}
+
+def SearchError: ToString {
+	/// Formats as `"search [<Kind>]: <message>"` or `"search [<Kind> <status>]: <message>"`.
+	pub fun ToString(self) -> String {
+		if self.status > 0 {
+			"search [" + self.KindName() + " " + self.status.ToString() + "]: " + self.message
+		} else {
+			"search [" + self.KindName() + "]: " + self.message
+		}
+	}
+}

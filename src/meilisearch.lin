@@ -1,0 +1,154 @@
+//! Sans-IO request/response codecs for the Meilisearch v1 HTTP API.
+
+import std.json
+import std.strings
+
+/// Builds the Meilisearch create-index URL path (`/indexes`).
+pub fun MeiliIndexesPath() -> String {
+	"/indexes"
+}
+
+/// Builds the Meilisearch single-index path (`/indexes/<index>`).
+pub fun MeiliIndexPath(index: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	.Ok("/indexes/" + EncodePathSegment(index))
+}
+
+/// Builds the Meilisearch documents collection path (`/indexes/<index>/documents`).
+pub fun MeiliDocumentsPath(index: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	.Ok("/indexes/" + EncodePathSegment(index) + "/documents")
+}
+
+/// Builds the Meilisearch single-document path (`/indexes/<index>/documents/<id>`).
+pub fun MeiliDocumentPath(index: String, id: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	try ValidateId(id)
+	.Ok("/indexes/" + EncodePathSegment(index) + "/documents/" + EncodePathSegment(id))
+}
+
+/// Builds the Meilisearch search path (`/indexes/<index>/search`).
+pub fun MeiliSearchPath(index: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	.Ok("/indexes/" + EncodePathSegment(index) + "/search")
+}
+
+/// Encodes a Meilisearch `POST /indexes` JSON body.
+pub fun BuildMeiliCreateIndexBody(index: String, primaryKey: String) -> String ! SearchError {
+	try ValidateIndex(index)
+	if primaryKey.Len() > 0 {
+		try ValidateAuthValue("primaryKey", primaryKey)
+	}
+	var sb = StringBuilder.WithCapacity(index.Len() + primaryKey.Len() + 32)
+	sb.Append("{\"uid\":")
+	AppendJsonString(var sb, index)
+	if primaryKey.Len() > 0 {
+		sb.Append(",\"primaryKey\":")
+		AppendJsonString(var sb, primaryKey)
+	}
+	sb.AppendByte(b'}')
+	.Ok(sb.Build())
+}
+
+/// Encodes a Meilisearch `POST /indexes/<index>/search` JSON query body.
+pub fun BuildMeiliQueryBody(q: SearchQuery) -> String ! SearchError {
+	try ValidateQuery(q)
+	var cap = q.query.Len() + q.filter.Len() + 64
+	if q.sort.Len() > 0 {
+		cap += q.sort.Len() * 24
+	}
+	var sb = StringBuilder.WithCapacity(cap)
+	sb.Append("{\"q\":")
+	AppendJsonString(var sb, q.query)
+	sb.Append(",\"limit\":")
+	sb.AppendI64(q.limit)
+	sb.Append(",\"offset\":")
+	sb.AppendI64(q.offset)
+	if q.filter.Len() > 0 {
+		sb.Append(",\"filter\":")
+		AppendJsonString(var sb, q.filter)
+	}
+	if q.sort.Len() > 0 {
+		sb.Append(",\"sort\":[")
+		var i: I64 = 0
+		for i < q.sort.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonString(var sb, q.sort[i])
+			i += 1
+		}
+		sb.AppendByte(b']')
+	}
+	sb.AppendByte(b'}')
+	.Ok(sb.Build())
+}
+
+/// Encodes a Meilisearch batch document payload (`[doc1,doc2,...]`).
+pub fun BuildMeiliDocsBody(docsJson: List[String]) -> String ! SearchError {
+	var total: I64 = 2
+	var i: I64 = 0
+	for i < docsJson.Len() {
+		total += docsJson[i].Len() + 1
+		i += 1
+	}
+	var sb = StringBuilder.WithCapacity(total)
+	sb.AppendByte(b'[')
+	i = 0
+	for i < docsJson.Len() {
+		let doc = docsJson[i].Trim()
+		if doc.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "document JSON must not be empty"))
+		}
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append(doc)
+		i += 1
+	}
+	sb.AppendByte(b']')
+	.Ok(sb.Build())
+}
+
+/// Parses a Meilisearch `POST /indexes/<index>/search` JSON response.
+pub fun ParseMeiliSearchResponse(raw: String) -> SearchResult ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Meilisearch search response must be a JSON object"))
+	}
+	let hitsArr = match root.GetArr("hits") {
+		.Some(a) => a
+		.None => return .Err(SearchError.New(.Parse, "Meilisearch search response missing 'hits' array"))
+	}
+	let hits = List[SearchHit].WithCapacity(hitsArr.Len())
+	var i: I64 = 0
+	for i < hitsArr.Len() {
+		let item = hitsArr[i]
+		let id = JsonReadId(item, "id")
+		let score = JsonReadScore(item, "_rankingScore")
+		hits.Push(SearchHit{ id: id; score: score; sourceJson: item.Stringify() })
+		i += 1
+	}
+	let total = match root.GetInt("totalHits") {
+		.Some(n) => n
+		.None => {
+			match root.GetInt("estimatedTotalHits") {
+				.Some(n) => n
+				.None => hits.Len()
+			}
+		}
+	}
+	let tookMs = root.GetInt("processingTimeMs") ?? 0
+	.Ok(SearchResult{ hits: hits; total: total; tookMs: tookMs })
+}
+
+/// Parses a Meilisearch `GET /indexes/<index>/documents/<id>` JSON response.
+pub fun ParseMeiliDocResponse(raw: String, fallbackId: String) -> SearchHit ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Meilisearch document response must be a JSON object"))
+	}
+	let parsedId = JsonReadId(root, "id")
+	let id = if parsedId.Len() > 0 { parsedId } else { fallbackId }
+	.Ok(SearchHit{ id: id; score: 0.0; sourceJson: raw.Trim() })
+}

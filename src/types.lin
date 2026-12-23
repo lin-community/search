@@ -1,0 +1,336 @@
+//! Shared public types, validation guards, and bounded JSON helpers for `search`.
+
+import std.encoding
+import std.json
+import std.strings
+
+/// Target search engine protocol backend.
+pub enum SearchBackend {
+	Meilisearch
+	Elasticsearch
+}
+
+/// Client configuration shared by Meilisearch v1 and Elasticsearch / OpenSearch 8.x.
+pub struct SearchConfig {
+	pub backend: SearchBackend
+	pub baseUrl: String
+	pub apiKey: String = ""
+	pub basicUser: String = ""
+	pub basicPass: String = ""
+	pub timeoutMs: I64 = 10000
+	pub maxResponseBytes: I64 = 16777216
+}
+
+/// Unified search request parameters.
+pub struct SearchQuery {
+	pub query: String
+	pub limit: I64 = 20
+	pub offset: I64 = 0
+	pub filter: String = ""
+	pub sort: List[String] = []
+}
+
+/// One returned document hit from `Search` or `GetDoc`.
+pub struct SearchHit {
+	pub id: String
+	pub score: F64 = 0.0
+	pub sourceJson: String
+}
+
+/// Unified search response envelope.
+pub struct SearchResult {
+	pub hits: List[SearchHit]
+	pub total: I64 = 0
+	pub tookMs: I64 = 0
+}
+
+pub const DEFAULT_JSON_MAX_DEPTH: I64 = 64
+const MAX_INDEX_BYTES: I64 = 255
+const MAX_ID_BYTES: I64 = 512
+const HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
+
+/// Validates a search index name, rejecting empty values, path traversal, separators, and controls.
+pub fun ValidateIndex(index: String) -> Unit ! SearchError {
+	let n = index.Len()
+	if n == 0 {
+		return .Err(SearchError.New(.InvalidIndex, "index name must not be empty"))
+	}
+	if n > MAX_INDEX_BYTES {
+		return .Err(SearchError.New(.InvalidIndex, "index name exceeds 255 bytes"))
+	}
+	if index == "." {
+		return .Err(SearchError.New(.InvalidIndex, "index name must not be '.'"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = index.ByteAt(i)
+		if b < 0x20u8 || b == 0x7fu8 || b == b' ' {
+			return .Err(SearchError.New(.InvalidIndex, "index name contains forbidden whitespace or control byte"))
+		}
+		if b == b'/' || b == b'\\' || b == b'?' || b == b'#' {
+			return .Err(SearchError.New(.InvalidIndex, "index name contains forbidden path or URI delimiter"))
+		}
+		if b == b'.' && i + 1 < n && index.ByteAt(i + 1) == b'.' {
+			return .Err(SearchError.New(.InvalidIndex, "index name must not contain '..'"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a document ID, rejecting empty values, path traversal, separators, and controls.
+pub fun ValidateId(id: String) -> Unit ! SearchError {
+	let n = id.Len()
+	if n == 0 {
+		return .Err(SearchError.New(.InvalidId, "document id must not be empty"))
+	}
+	if n > MAX_ID_BYTES {
+		return .Err(SearchError.New(.InvalidId, "document id exceeds 512 bytes"))
+	}
+	if id == "." {
+		return .Err(SearchError.New(.InvalidId, "document id must not be '.'"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = id.ByteAt(i)
+		if b < 0x20u8 || b == 0x7fu8 {
+			return .Err(SearchError.New(.InvalidId, "document id contains forbidden control byte"))
+		}
+		if b == b'/' || b == b'\\' || b == b'?' || b == b'#' {
+			return .Err(SearchError.New(.InvalidId, "document id contains forbidden path or URI delimiter"))
+		}
+		if b == b'.' && i + 1 < n && id.ByteAt(i + 1) == b'.' {
+			return .Err(SearchError.New(.InvalidId, "document id must not contain '..'"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates that `s` contains no CR, LF, or NUL bytes (for header/auth fields).
+pub fun ValidateAuthValue(label: String, s: String) -> Unit ! SearchError {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'\r' || b == b'\n' || b == 0u8 {
+			return .Err(SearchError.New(.Http, label + " contains forbidden CR, LF, or NUL byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates and normalizes `baseUrl` (allows only `http://` or `https://` with a non-empty host).
+pub fun ValidateBaseUrl(rawUrl: String) -> String ! SearchError {
+	if rawUrl.Len() == 0 {
+		return .Err(SearchError.New(.Http, "baseUrl must not be empty"))
+	}
+	var j: I64 = 0
+	for j < rawUrl.Len() {
+		let b = rawUrl.ByteAt(j)
+		if b == b'\r' || b == b'\n' || b == 0u8 || b < 0x20u8 || b == 0x7fu8 {
+			return .Err(SearchError.New(.Http, "baseUrl contains forbidden control byte"))
+		}
+		j += 1
+	}
+	let trimmed = rawUrl.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(SearchError.New(.Http, "baseUrl must not be empty"))
+	}
+	var i: I64 = 0
+	for i < trimmed.Len() {
+		let b = trimmed.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7fu8 || b == b'?' || b == b'#' || b == b'\\' {
+			return .Err(SearchError.New(.Http, "baseUrl contains forbidden character"))
+		}
+		i += 1
+	}
+	let lower = trimmed.ToAsciiLower()
+	var prefixLen: I64 = 0
+	if lower.StartsWith("http://") {
+		prefixLen = 7
+	} else if lower.StartsWith("https://") {
+		prefixLen = 8
+	} else {
+		return .Err(SearchError.New(.Http, "baseUrl must use http:// or https:// scheme"))
+	}
+	let rest = String.FromBytes(trimmed.Bytes()[prefixLen..trimmed.Len()])
+	let slashIdx = rest.IndexOf("/") ?? rest.Len()
+	if slashIdx <= 0 {
+		return .Err(SearchError.New(.Http, "baseUrl must include a host"))
+	}
+	let authority = String.FromBytes(rest.Bytes()[0..slashIdx])
+	if authority.IndexOf("@") != .None {
+		return .Err(SearchError.New(.Http, "baseUrl must not embed userinfo; use basicUser/basicPass"))
+	}
+	if authority.StartsWith(":") || authority.EndsWith(":") {
+		return .Err(SearchError.New(.Http, "baseUrl has malformed host:port"))
+	}
+	var end = trimmed.Len()
+	for end > prefixLen && trimmed.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	.Ok(String.FromBytes(trimmed.Bytes()[0..end]))
+}
+
+/// Validates a `SearchConfig` and returns the normalized `baseUrl`.
+pub fun ValidateConfig(cfg: SearchConfig) -> String ! SearchError {
+	let normalized = try ValidateBaseUrl(cfg.baseUrl)
+	try ValidateAuthValue("apiKey", cfg.apiKey)
+	try ValidateAuthValue("basicUser", cfg.basicUser)
+	try ValidateAuthValue("basicPass", cfg.basicPass)
+	if cfg.basicUser.Len() > 0 && cfg.basicUser.IndexOf(":") != .None {
+		return .Err(SearchError.New(.Http, "basicUser must not contain ':'"))
+	}
+	if cfg.timeoutMs <= 0 {
+		return .Err(SearchError.New(.Http, "timeoutMs must be > 0"))
+	}
+	if cfg.maxResponseBytes <= 0 {
+		return .Err(SearchError.New(.Http, "maxResponseBytes must be > 0"))
+	}
+	.Ok(normalized)
+}
+
+/// Validates query bounds before encoding a search request.
+pub fun ValidateQuery(q: SearchQuery) -> Unit ! SearchError {
+	if q.limit < 0 {
+		return .Err(SearchError.New(.Http, "search query limit must be >= 0"))
+	}
+	if q.offset < 0 {
+		return .Err(SearchError.New(.Http, "search query offset must be >= 0"))
+	}
+	.Ok(.())
+}
+
+/// Percent-encodes a single URL path segment after validation.
+pub fun EncodePathSegment(seg: String) -> String {
+	encoding.UrlEncode(seg.Bytes())
+}
+
+/// Parses JSON with duplicate-key rejection and a bounded nesting depth.
+pub fun ParseJsonBounded(raw: String) -> json.JsonValue ! SearchError {
+	match json.ParseWith(raw, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: DEFAULT_JSON_MAX_DEPTH }) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(SearchError.New(.Parse, "invalid JSON response: " + e.ToString()))
+	}
+}
+
+/// Appends a quoted, RFC 8259 escaped JSON string directly into `sb`.
+pub fun AppendJsonString(var sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		let needsEsc = b == b'"' || b == b'\\' || b < 0x20u8
+		if needsEsc {
+			if i > start {
+				sb.AppendSlice(bytes[start..i])
+			}
+			if b == b'"' {
+				sb.Append("\\\"")
+			} else if b == b'\\' {
+				sb.Append("\\\\")
+			} else if b == 0x08u8 {
+				sb.Append("\\b")
+			} else if b == 0x0cu8 {
+				sb.Append("\\f")
+			} else if b == b'\n' {
+				sb.Append("\\n")
+			} else if b == b'\r' {
+				sb.Append("\\r")
+			} else if b == b'\t' {
+				sb.Append("\\t")
+			} else {
+				sb.Append("\\u00")
+				sb.AppendByte(HEX_DIGITS[(b >> 4 & 0x0fu8) as I64])
+				sb.AppendByte(HEX_DIGITS[(b & 0x0fu8) as I64])
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	if start < n {
+		sb.AppendSlice(bytes[start..n])
+	}
+	sb.AppendByte(b'"')
+}
+
+/// Appends a single JSON document trimmed to one line (safe for NDJSON `_bulk`).
+///
+/// Outside JSON string literals, raw CR/LF bytes are stripped; inside string literals,
+/// unescaped CR, LF, or NUL bytes are rejected to prevent NDJSON injection.
+pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Unit ! SearchError {
+	let trimmed = doc.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(SearchError.New(.Parse, "document JSON must not be empty"))
+	}
+	let bytes = trimmed.Bytes()
+	let n = bytes.Len()
+	var inStr = false
+	var escaped = false
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if b == b'\\' {
+				escaped = true
+			} else if b == b'"' {
+				inStr = false
+			} else if b == b'\r' || b == b'\n' || b == 0u8 {
+				return .Err(SearchError.New(.Parse, "document JSON string contains unescaped control byte"))
+			}
+		} else {
+			if b == b'"' {
+				inStr = true
+			} else if b == 0u8 {
+				return .Err(SearchError.New(.Parse, "document JSON contains NUL byte"))
+			} else if b == b'\r' || b == b'\n' {
+				if i > segStart {
+					sb.AppendSlice(bytes[segStart..i])
+				}
+				segStart = i + 1
+			}
+		}
+		i += 1
+	}
+	if inStr {
+		return .Err(SearchError.New(.Parse, "document JSON has unterminated string literal"))
+	}
+	if segStart < n {
+		sb.AppendSlice(bytes[segStart..n])
+	}
+	.Ok(.())
+}
+
+/// Reads a document ID field as a string, accepting either JSON string or integer values.
+pub fun JsonReadId(obj: json.JsonValue, key: String) -> String {
+	match obj.GetStr(key) {
+		.Some(s) => s
+		.None => {
+			match obj.GetInt(key) {
+				.Some(n) => n.ToString()
+				.None => ""
+			}
+		}
+	}
+}
+
+/// Reads a score field as `F64`, accepting JSON float or integer values (defaults to `0.0`).
+pub fun JsonReadScore(obj: json.JsonValue, key: String) -> F64 {
+	match obj.GetFloat(key) {
+		.Some(f) => f
+		.None => {
+			match obj.GetInt(key) {
+				.Some(n) => n as F64
+				.None => 0.0
+			}
+		}
+	}
+}

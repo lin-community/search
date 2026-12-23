@@ -1,0 +1,234 @@
+//! Unified HTTP client for Meilisearch v1 and Elasticsearch / OpenSearch 8.x.
+
+@file:When(BuildTarget.HAS_NET)
+
+import grove.err
+import grove.http as ghttp
+import std.strings
+
+const MAX_ERROR_SNIPPET_BYTES: I64 = 256
+
+/// Unified search client backed by `grove.http.Client`.
+pub struct SearchClient {
+	cfg: SearchConfig
+	baseUrl: String
+	httpClient: ghttp.Client
+}
+
+fun MapGroveError(e: err.GroveError) -> SearchError {
+	let kind = match e.kind {
+		.LimitExceeded => SearchErrorKind.LimitExceeded
+		.Timeout => SearchErrorKind.Timeout
+		.Io => SearchErrorKind.Io
+		.Network => SearchErrorKind.Io
+		.Tls => SearchErrorKind.Io
+		.Parse => SearchErrorKind.Parse
+		.NotFound => SearchErrorKind.NotFound
+		_ => SearchErrorKind.Http
+	}
+	SearchError.New(kind, e.message)
+}
+
+fun TruncateSnippet(s: String) -> String {
+	let trimmed = s.Trim()
+	if trimmed.Len() <= MAX_ERROR_SNIPPET_BYTES {
+		trimmed
+	} else {
+		String.FromBytes(trimmed.Bytes()[0..MAX_ERROR_SNIPPET_BYTES]) + "..."
+	}
+}
+
+fun MapHttpStatus(status: I64, bodyText: String) -> SearchError {
+	let detail = TruncateSnippet(bodyText)
+	let msg = if detail.Len() > 0 { "HTTP " + status.ToString() + ": " + detail } else { "HTTP " + status.ToString() }
+	if status == 401 || status == 403 {
+		SearchError.WithStatus(.Auth, status, msg)
+	} else if status == 404 {
+		SearchError.WithStatus(.NotFound, status, msg)
+	} else {
+		SearchError.WithStatus(.Http, status, msg)
+	}
+}
+
+fun ApplyAuth(cfg: SearchConfig, req: ghttp.RequestBuilder) -> ghttp.RequestBuilder {
+	if cfg.apiKey.Len() > 0 {
+		match cfg.backend {
+			.Meilisearch => req.BearerAuth(cfg.apiKey)
+			.Elasticsearch => req.Header("Authorization", "ApiKey " + cfg.apiKey)
+		}
+	} else if cfg.basicUser.Len() > 0 || cfg.basicPass.Len() > 0 {
+		req.BasicAuth(cfg.basicUser, cfg.basicPass)
+	} else {
+		req
+	}
+}
+
+def SearchClient {
+	/// Creates a validated `SearchClient` for Meilisearch v1 or Elasticsearch / OpenSearch 8.x.
+	pub fun New(cfg: SearchConfig) -> SearchClient ! SearchError {
+		let baseUrl = try ValidateConfig(cfg)
+		let opts = ghttp.ClientOptions{
+			baseUrl: baseUrl
+			userAgent: "lin-search/0.1.0"
+			connectTimeoutMs: cfg.timeoutMs
+			ioTimeoutMs: cfg.timeoutMs
+			maxResponseBytes: cfg.maxResponseBytes
+			followRedirects: false
+		}
+		let hc = match ghttp.Client.New(opts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		.Ok(SearchClient{ cfg: cfg; baseUrl: baseUrl; httpClient: hc })
+	}
+
+	/// Closes idle pooled HTTP keep-alive connections held by this client.
+	pub fun Close(self) {
+		self.httpClient.CloseIdleConnections()
+	}
+
+	/// Creates an index with the backend's default settings.
+	pub fun CreateIndex(self, index: String) -> Unit ! SearchError {
+		self.CreateIndexWithPrimaryKey(index, "")
+	}
+
+	/// Creates an index, passing `primaryKey` when supported (Meilisearch).
+	pub fun CreateIndexWithPrimaryKey(self, index: String, primaryKey: String) -> Unit ! SearchError {
+		match self.cfg.backend {
+			.Meilisearch => {
+				let body = try BuildMeiliCreateIndexBody(index, primaryKey)
+				_ = try self.sendJson("POST", MeiliIndexesPath(), body)
+				.Ok(.())
+			}
+			.Elasticsearch => {
+				let path = try EsIndexPath(index)
+				_ = try self.sendJson("PUT", path, "{}")
+				.Ok(.())
+			}
+		}
+	}
+
+	/// Deletes an index by name.
+	pub fun DeleteIndex(self, index: String) -> Unit ! SearchError {
+		let path = match self.cfg.backend {
+			.Meilisearch => try MeiliIndexPath(index)
+			.Elasticsearch => try EsIndexPath(index)
+		}
+		_ = try self.sendEmpty("DELETE", path)
+		.Ok(.())
+	}
+
+	/// Indexes a batch of JSON document strings into `index`.
+	pub fun IndexDocs(self, index: String, docsJson: List[String]) -> Unit ! SearchError {
+		try ValidateIndex(index)
+		if docsJson.Len() == 0 { return .Ok(.()) }
+		match self.cfg.backend {
+			.Meilisearch => {
+				let path = try MeiliDocumentsPath(index)
+				let body = try BuildMeiliDocsBody(docsJson)
+				_ = try self.sendJson("POST", path, body)
+				.Ok(.())
+			}
+			.Elasticsearch => self.Bulk(index, docsJson)
+		}
+	}
+
+	/// Performs a bulk document indexing operation on `index`.
+	///
+	/// Uses `POST /indexes/<index>/documents` on Meilisearch and NDJSON `POST /<index>/_bulk` on Elasticsearch.
+	pub fun Bulk(self, index: String, docsJson: List[String]) -> Unit ! SearchError {
+		try ValidateIndex(index)
+		if docsJson.Len() == 0 { return .Ok(.()) }
+		match self.cfg.backend {
+			.Meilisearch => {
+				let path = try MeiliDocumentsPath(index)
+				let body = try BuildMeiliDocsBody(docsJson)
+				_ = try self.sendJson("POST", path, body)
+				.Ok(.())
+			}
+			.Elasticsearch => {
+				let path = try EsBulkPath(index)
+				let body = try BuildEsBulkBody(index, docsJson)
+				let respText = try self.sendRaw("POST", path, "application/x-ndjson", body)
+				try CheckEsBulkResponse(respText)
+				.Ok(.())
+			}
+		}
+	}
+
+	/// Executes a search query against `index` and returns normalized hits.
+	pub fun Search(self, index: String, q: SearchQuery) -> SearchResult ! SearchError {
+		match self.cfg.backend {
+			.Meilisearch => {
+				let path = try MeiliSearchPath(index)
+				let body = try BuildMeiliQueryBody(q)
+				let respText = try self.sendJson("POST", path, body)
+				ParseMeiliSearchResponse(respText)
+			}
+			.Elasticsearch => {
+				let path = try EsSearchPath(index)
+				let body = try BuildEsQueryBody(q)
+				let respText = try self.sendJson("POST", path, body)
+				ParseEsSearchResponse(respText)
+			}
+		}
+	}
+
+	/// Fetches a single document by `index` and `id`.
+	pub fun GetDoc(self, index: String, id: String) -> SearchHit ! SearchError {
+		match self.cfg.backend {
+			.Meilisearch => {
+				let path = try MeiliDocumentPath(index, id)
+				let respText = try self.sendEmpty("GET", path)
+				ParseMeiliDocResponse(respText, id)
+			}
+			.Elasticsearch => {
+				let path = try EsDocumentPath(index, id)
+				let respText = try self.sendEmpty("GET", path)
+				ParseEsDocResponse(respText, id)
+			}
+		}
+	}
+
+	/// Deletes a single document by `index` and `id`.
+	pub fun DeleteDoc(self, index: String, id: String) -> Unit ! SearchError {
+		let path = match self.cfg.backend {
+			.Meilisearch => try MeiliDocumentPath(index, id)
+			.Elasticsearch => try EsDocumentPath(index, id)
+		}
+		_ = try self.sendEmpty("DELETE", path)
+		.Ok(.())
+	}
+
+	fun sendEmpty(self, method: String, path: String) -> String ! SearchError {
+		let req = ApplyAuth(self.cfg, self.httpClient.Request(method, self.baseUrl + path))
+		self.execute(req)
+	}
+
+	fun sendJson(self, method: String, path: String, jsonBody: String) -> String ! SearchError {
+		let req = ApplyAuth(self.cfg, self.httpClient.Request(method, self.baseUrl + path).JsonBody(jsonBody))
+		self.execute(req)
+	}
+
+	fun sendRaw(self, method: String, path: String, contentType: String, body: String) -> String ! SearchError {
+		let data = List[U8].WithCapacity(body.Len())
+		if body.Len() > 0 {
+			data.AppendSlice(body.Bytes())
+		}
+		let req = ApplyAuth(self.cfg, self.httpClient.Request(method, self.baseUrl + path).BytesBody(contentType, data))
+		self.execute(req)
+	}
+
+	fun execute(self, req: ghttp.RequestBuilder) -> String ! SearchError {
+		let resp = match req.TimeoutMs(self.cfg.timeoutMs).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		if resp.body.Len() > self.cfg.maxResponseBytes {
+			return .Err(SearchError.New(.LimitExceeded, "response body exceeds maxResponseBytes"))
+		}
+		let text = resp.Text()
+		if !resp.Ok() { return .Err(MapHttpStatus(resp.status, text)) }
+		.Ok(text)
+	}
+}

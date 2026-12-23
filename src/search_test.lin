@@ -1,0 +1,293 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun TestMakeDocs(count: I64) -> List[String] {
+	let out = List[String].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		let sb = StringBuilder.WithCapacity(96)
+		sb.Append("{\"id\":\"doc-")
+		sb.AppendI64(i)
+		sb.Append("\",\"title\":\"Article ")
+		sb.AppendI64(i)
+		sb.Append("\",\"category\":\"news\"}")
+		out.Push(sb.Build())
+		i += 1
+	}
+	out
+}
+
+fun TestMakeMeiliHitsJson(count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 96 + 96)
+	sb.Append("{\"hits\":[")
+	var i: I64 = 0
+	for i < count {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"id\":\"m-")
+		sb.AppendI64(i)
+		sb.Append("\",\"title\":\"Meili Doc ")
+		sb.AppendI64(i)
+		sb.Append("\",\"_rankingScore\":0.75}")
+		i += 1
+	}
+	sb.Append("],\"estimatedTotalHits\":")
+	sb.AppendI64(count)
+	sb.Append(",\"processingTimeMs\":4}")
+	sb.Build()
+}
+
+fun TestMakeEsHitsJson(count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 128 + 96)
+	sb.Append("{\"took\":7,\"hits\":{\"total\":{\"value\":")
+	sb.AppendI64(count)
+	sb.Append(",\"relation\":\"eq\"},\"hits\":[")
+	var i: I64 = 0
+	for i < count {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"_index\":\"books\",\"_id\":\"e-")
+		sb.AppendI64(i)
+		sb.Append("\",\"_score\":1.5,\"_source\":{\"title\":\"ES Doc ")
+		sb.AppendI64(i)
+		sb.Append("\"}}")
+		i += 1
+	}
+	sb.Append("]}}")
+	sb.Build()
+}
+
+@Test
+fun TestValidateBaseUrlAndAuth(t: ^testing.Test) {
+	match ValidateBaseUrl("http://127.0.0.1:7700/") {
+		.Ok(u) => t.Equal(u, "http://127.0.0.1:7700")
+		.Err(e) => t.Fail("expected valid http url: " + e.ToString())
+	}
+	match ValidateBaseUrl("HTTPS://search.example.com/prefix///") {
+		.Ok(u) => t.Equal(u, "HTTPS://search.example.com/prefix")
+		.Err(e) => t.Fail("expected valid https url: " + e.ToString())
+	}
+
+	let badUrls: List[String] = ["", "file:///etc/passwd", "javascript:alert(1)", "data:text/plain,hi", "ftp://example.com", "http://", "http://user:pass@localhost:9200", "http://localhost:9200?foo=bar", "http://localhost:9200#frag", "http://localhost:9200\r\nX-Evil: 1", "http://localhost:9200\n", "http://localhost:9200\0", "http://localhost:9200\\path", "http://:9200", "http://localhost:"]
+	for bad in badUrls {
+		let err = t.AssertErr(ValidateBaseUrl(bad))
+		t.Equal(err.kind, SearchErrorKind.Http)
+	}
+
+	let badCfgApi = SearchConfig{
+		backend: .Meilisearch
+		baseUrl: "http://127.0.0.1:7700"
+		apiKey: "tok\r\nInjected: 1"
+	}
+	t.Equal(t.AssertErr(ValidateConfig(badCfgApi)).kind, SearchErrorKind.Http)
+
+	let badCfgUser = SearchConfig{
+		backend: .Elasticsearch
+		baseUrl: "http://127.0.0.1:9200"
+		basicUser: "admin\n"
+		basicPass: "secret"
+	}
+	t.Equal(t.AssertErr(ValidateConfig(badCfgUser)).kind, SearchErrorKind.Http)
+
+	let badCfgPass = SearchConfig{
+		backend: .Elasticsearch
+		baseUrl: "http://127.0.0.1:9200"
+		basicUser: "admin"
+		basicPass: "sec\0ret"
+	}
+	t.Equal(t.AssertErr(ValidateConfig(badCfgPass)).kind, SearchErrorKind.Http)
+
+	let badCfgColon = SearchConfig{
+		backend: .Elasticsearch
+		baseUrl: "http://127.0.0.1:9200"
+		basicUser: "ad:min"
+		basicPass: "secret"
+	}
+	t.Equal(t.AssertErr(ValidateConfig(badCfgColon)).kind, SearchErrorKind.Http)
+
+	let badCfgLimit = SearchConfig{
+		backend: .Meilisearch
+		baseUrl: "http://127.0.0.1:7700"
+		maxResponseBytes: 0
+	}
+	t.Equal(t.AssertErr(ValidateConfig(badCfgLimit)).kind, SearchErrorKind.Http)
+
+	let badCfgTimeout = SearchConfig{
+		backend: .Meilisearch
+		baseUrl: "http://127.0.0.1:7700"
+		timeoutMs: 0
+	}
+	t.Equal(t.AssertErr(ValidateConfig(badCfgTimeout)).kind, SearchErrorKind.Http)
+}
+
+@Test
+fun TestValidateIndexAndIdAdversarial(t: ^testing.Test) {
+	t.AssertOk(ValidateIndex("books_v1-2026.01"))
+	t.AssertOk(ValidateId("doc-123:abc_def"))
+	t.AssertOk(ValidateId("article with spaces"))
+
+	let badValues: List[String] = ["", ".", "..", "a..b", "../secret", "a/b", "a\\b", "idx?x=1", "idx#frag", "idx\r\n", "idx\n", "idx\r", "idx\0", "idx\t"]
+	for bad in badValues {
+		let ei = t.AssertErr(ValidateIndex(bad))
+		t.Equal(ei.kind, SearchErrorKind.InvalidIndex)
+		let ed = t.AssertErr(ValidateId(bad))
+		t.Equal(ed.kind, SearchErrorKind.InvalidId)
+	}
+
+	// Spaces are rejected in index names.
+	t.Equal(t.AssertErr(ValidateIndex("my index")).kind, SearchErrorKind.InvalidIndex)
+
+	// Exact boundary assertions: index 255 OK / 256 Err; id 512 OK / 513 Err.
+	let okIdx = "a".Repeat(255)
+	let badIdx = "a".Repeat(256)
+	t.AssertOk(ValidateIndex(okIdx))
+	t.Equal(t.AssertErr(ValidateIndex(badIdx)).kind, SearchErrorKind.InvalidIndex)
+
+	let okId = "d".Repeat(512)
+	let badId = "d".Repeat(513)
+	t.AssertOk(ValidateId(okId))
+	t.Equal(t.AssertErr(ValidateId(badId)).kind, SearchErrorKind.InvalidId)
+}
+
+@Test
+fun TestMeilisearchCodecs(t: ^testing.Test) {
+	let path = t.AssertOk(MeiliDocumentPath("movies", "id 100%"))
+	t.Equal(path, "/indexes/movies/documents/id%20100%25")
+
+	let createBody = t.AssertOk(BuildMeiliCreateIndexBody("movies", "id"))
+	t.Equal(createBody, "{\"uid\":\"movies\",\"primaryKey\":\"id\"}")
+
+	let q = SearchQuery{
+		query: "rust \"lin\"\nlang"
+		limit: 15
+		offset: 5
+		filter: "rating > 8"
+		sort: ["year:desc", "title:asc"]
+	}
+	let qBody = t.AssertOk(BuildMeiliQueryBody(q))
+	t.Assert(qBody.Contains("\"q\":\"rust \\\"lin\\\"\\nlang\""))
+	t.Assert(qBody.Contains("\"limit\":15"))
+	t.Assert(qBody.Contains("\"offset\":5"))
+	t.Assert(qBody.Contains("\"filter\":\"rating > 8\""))
+	t.Assert(qBody.Contains("\"sort\":[\"year:desc\",\"title:asc\"]"))
+
+	let docs = TestMakeDocs(2)
+	let docsBody = t.AssertOk(BuildMeiliDocsBody(docs))
+	t.Assert(docsBody.StartsWith("[{\"id\":\"doc-0\""))
+	t.Assert(docsBody.EndsWith("}]"))
+
+	let rawResp = "{\"hits\":[{\"id\":42,\"title\":\"Lin\",\"_rankingScore\":0.95}],\"totalHits\":120,\"processingTimeMs\":3}"
+	let parsed = t.AssertOk(ParseMeiliSearchResponse(rawResp))
+	t.Equal(parsed.total, 120)
+	t.Equal(parsed.tookMs, 3)
+	t.Equal(parsed.hits.Len(), 1)
+	t.Equal(parsed.hits[0].id, "42")
+	t.Assert(parsed.hits[0].score > 0.9 && parsed.hits[0].score < 1.0)
+	t.Assert(parsed.hits[0].sourceJson.Contains("\"title\":\"Lin\""))
+
+	let doc = t.AssertOk(ParseMeiliDocResponse("{\"id\":\"m7\",\"name\":\"hi\"}", "fallback"))
+	t.Equal(doc.id, "m7")
+	t.Assert(doc.sourceJson.Contains("\"name\":\"hi\""))
+}
+
+@Test
+fun TestElasticsearchCodecs(t: ^testing.Test) {
+	let q = SearchQuery{
+		query: "search engine"
+		limit: 10
+		offset: 20
+		filter: "status:published"
+		sort: ["created_at:desc", "_score"]
+	}
+	let qBody = t.AssertOk(BuildEsQueryBody(q))
+	t.Assert(qBody.Contains("\"from\":20"))
+	t.Assert(qBody.Contains("\"size\":10"))
+	t.Assert(qBody.Contains("\"multi_match\":{\"query\":\"search engine\"}"))
+	t.Assert(qBody.Contains("\"query_string\":{\"query\":\"status:published\"}"))
+	t.Assert(qBody.Contains("{\"created_at\":{\"order\":\"desc\"}}"))
+	t.Assert(qBody.Contains("\"_score\""))
+
+	let emptyQ = t.AssertOk(BuildEsQueryBody(SearchQuery{ query: "" }))
+	t.Assert(emptyQ.Contains("\"match_all\":{}"))
+
+	// Pretty-printed JSON is compacted to one line per document in NDJSON bulk.
+	let docs: List[String] = ["{\n  \"title\": \"A\"\n}", "{\"title\":\"B\"}"]
+	let bulk = t.AssertOk(BuildEsBulkBody("books", docs))
+	let lines = bulk.Split("\n")
+	// 2 pairs * 2 lines + trailing empty string after final '\n' = 5
+	t.Equal(lines.Len(), 5)
+	t.Equal(lines[0], "{\"index\":{\"_index\":\"books\"}}")
+	t.Equal(lines[1], "{  \"title\": \"A\"}")
+	t.Equal(lines[2], "{\"index\":{\"_index\":\"books\"}}")
+	t.Equal(lines[3], "{\"title\":\"B\"}")
+	t.Equal(lines[4], "")
+
+	// Unescaped newline inside a JSON string is rejected to prevent NDJSON injection.
+	let evil: List[String] = ["{\"title\":\"bad\n{\"delete\":{\"_id\":\"1\"}}\"}"]
+	t.Equal(t.AssertErr(BuildEsBulkBody("books", evil)).kind, SearchErrorKind.Parse)
+
+	let rawEs = "{\"took\":9,\"hits\":{\"total\":{\"value\":500,\"relation\":\"eq\"},\"hits\":[{\"_id\":\"e1\",\"_score\":2.25,\"_source\":{\"title\":\"Found\"}}]}}"
+	let res = t.AssertOk(ParseEsSearchResponse(rawEs))
+	t.Equal(res.total, 500)
+	t.Equal(res.tookMs, 9)
+	t.Equal(res.hits.Len(), 1)
+	t.Equal(res.hits[0].id, "e1")
+	t.Equal(res.hits[0].score, 2.25)
+	t.Assert(res.hits[0].sourceJson.Contains("\"title\":\"Found\""))
+
+	// Legacy integer hits.total + null _score
+	let legacyEs = "{\"took\":1,\"hits\":{\"total\":3,\"hits\":[{\"_id\":\"e2\",\"_score\":null,\"_source\":{}}]}}"
+	let legacyRes = t.AssertOk(ParseEsSearchResponse(legacyEs))
+	t.Equal(legacyRes.total, 3)
+	t.Equal(legacyRes.hits[0].score, 0.0)
+
+	// found:false maps to NotFound
+	let missing = t.AssertErr(ParseEsDocResponse("{\"_id\":\"x\",\"found\":false}", "x"))
+	t.Equal(missing.kind, SearchErrorKind.NotFound)
+
+	// Bulk partial error detection
+	let okBulk = "{\"took\":2,\"errors\":false,\"items\":[]}"
+	t.AssertOk(CheckEsBulkResponse(okBulk))
+	let errBulk = "{\"took\":2,\"errors\":true,\"items\":[{\"index\":{\"status\":400,\"error\":{\"reason\":\"mapper_parsing_exception\"}}}]}"
+	let bErr = t.AssertErr(CheckEsBulkResponse(errBulk))
+	t.Equal(bErr.kind, SearchErrorKind.Http)
+	t.Assert(bErr.message.Contains("mapper_parsing_exception"))
+}
+
+@Test
+fun TestBoundedJsonAndLargePayloadStress(t: ^testing.Test) {
+	// Duplicate key rejected by std.json ParseWith.
+	let dup = "{\"hits\":[],\"hits\":[]}"
+	t.Equal(t.AssertErr(ParseMeiliSearchResponse(dup)).kind, SearchErrorKind.Parse)
+
+	// Deeply nested JSON exceeding maxDepth (64) rejected.
+	let deep = "[".Repeat(70) + "]".Repeat(70)
+	t.Equal(t.AssertErr(ParseJsonBounded(deep)).kind, SearchErrorKind.Parse)
+
+	// Negative query bounds rejected.
+	t.Equal(t.AssertErr(ValidateQuery(SearchQuery{ query: "x"; limit: -1 })).kind, SearchErrorKind.Http)
+	t.Equal(t.AssertErr(ValidateQuery(SearchQuery{ query: "x"; offset: -1 })).kind, SearchErrorKind.Http)
+
+	// Large payload stress: 500 documents bulk + 500 hits parse round-trip.
+	let docs = TestMakeDocs(500)
+	let bulk = t.AssertOk(BuildEsBulkBody("stress_idx", docs))
+	t.Assert(bulk.Len() > 25000)
+
+	let meiliJson = TestMakeMeiliHitsJson(500)
+	let meiliRes = t.AssertOk(ParseMeiliSearchResponse(meiliJson))
+	t.Equal(meiliRes.hits.Len(), 500)
+	t.Equal(meiliRes.total, 500)
+	t.Equal(meiliRes.hits[0].id, "m-0")
+	t.Equal(meiliRes.hits[499].id, "m-499")
+
+	let esJson = TestMakeEsHitsJson(500)
+	let esRes = t.AssertOk(ParseEsSearchResponse(esJson))
+	t.Equal(esRes.hits.Len(), 500)
+	t.Equal(esRes.total, 500)
+	t.Equal(esRes.hits[0].id, "e-0")
+	t.Equal(esRes.hits[499].id, "e-499")
+}
