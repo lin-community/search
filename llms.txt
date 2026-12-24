@@ -1,0 +1,72 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Unified HTTP client for Meilisearch v1 and Elasticsearch / OpenSearch 8.x.
+- `pub struct SearchClient { /* private fields */ }` — Unified search client backed by `grove.http.Client`.
+- `pub fun SearchClient.New(cfg: SearchConfig) -> Result[SearchClient,SearchError]` — Creates a validated `SearchClient` for Meilisearch v1 or Elasticsearch / OpenSearch 8.x.
+- `pub fun SearchClient.Close(self)` — Closes idle pooled HTTP keep-alive connections held by this client.
+- `pub fun SearchClient.CreateIndex(self, index: String) -> Result[Unit,SearchError]` — Creates an index with the backend's default settings.
+- `pub fun SearchClient.CreateIndexWithPrimaryKey(self, index: String, primaryKey: String) -> Result[Unit,SearchError]` — Creates an index, passing `primaryKey` when supported (Meilisearch).
+- `pub fun SearchClient.DeleteIndex(self, index: String) -> Result[Unit,SearchError]` — Deletes an index by name.
+- `pub fun SearchClient.IndexDocs(self, index: String, docsJson: List[String]) -> Result[Unit,SearchError]` — Indexes a batch of JSON document strings into `index`.
+- `pub fun SearchClient.Bulk(self, index: String, docsJson: List[String]) -> Result[Unit,SearchError]` — Performs a bulk document indexing operation on `index`.
+- `pub fun SearchClient.Search(self, index: String, q: SearchQuery) -> Result[SearchResult,SearchError]` — Executes a search query against `index` and returns normalized hits.
+- `pub fun SearchClient.GetDoc(self, index: String, id: String) -> Result[SearchHit,SearchError]` — Fetches a single document by `index` and `id`.
+- `pub fun SearchClient.DeleteDoc(self, index: String, id: String) -> Result[Unit,SearchError]` — Deletes a single document by `index` and `id`.
+- `pub fun EsIndexPath(index: String) -> Result[String,SearchError]` — Builds the Elasticsearch index path (`/<index>`).
+- `pub fun EsBulkPath(index: String) -> Result[String,SearchError]` — Builds the Elasticsearch bulk path (`/<index>/_bulk`).
+- `pub fun EsSearchPath(index: String) -> Result[String,SearchError]` — Builds the Elasticsearch search path (`/<index>/_search`).
+- `pub fun EsDocumentPath(index: String, id: String) -> Result[String,SearchError]` — Builds the Elasticsearch single-document path (`/<index>/_doc/<id>`).
+- `pub fun BuildEsQueryBody(q: SearchQuery) -> Result[String,SearchError]` — Encodes an Elasticsearch / OpenSearch `POST /<index>/_search` JSON body.
+- `pub fun BuildEsBulkBody(index: String, docsJson: List[String]) -> Result[String,SearchError]` — Encodes an Elasticsearch / OpenSearch NDJSON `_bulk` body for indexing `docsJson`.
+- `pub fun CheckEsBulkResponse(raw: String) -> Result[Unit,SearchError]` — Checks an Elasticsearch `_bulk` JSON response and surfaces partial item failures.
+- `pub fun ParseEsSearchResponse(raw: String) -> Result[SearchResult,SearchError]` — Parses an Elasticsearch / OpenSearch `POST /<index>/_search` JSON response.
+- `pub fun ParseEsDocResponse(raw: String, fallbackId: String) -> Result[SearchHit,SearchError]` — Parses an Elasticsearch / OpenSearch `GET /<index>/_doc/<id>` JSON response.
+- `pub enum SearchErrorKind { InvalidIndex InvalidId Http Auth NotFound Parse LimitExceeded Timeout Io }` — Categories of errors produced by `search` validation, codecs, and HTTP operations.
+- `pub struct SearchError { pub kind: SearchErrorKind pub status: I64 pub message: String }` — Structured error returned by `search` operations.
+- `pub fun SearchError.New(kind: SearchErrorKind, message: String) -> SearchError` — Creates a new `SearchError` with `kind` and `message`.
+- `pub fun SearchError.WithStatus(kind: SearchErrorKind, status: I64, message: String) -> SearchError` — Creates a new `SearchError` associated with an HTTP status code.
+- `pub fun SearchError.KindName(self) -> String` — Returns the canonical name of this error's kind.
+- `pub fun SearchError.ToString(self) -> String` — Formats as `"search [<Kind>]: <message>"` or `"search [<Kind> <status>]: <message>"`.
+- `pub fun MeiliIndexesPath() -> String` — Builds the Meilisearch create-index URL path (`/indexes`).
+- `pub fun MeiliIndexPath(index: String) -> Result[String,SearchError]` — Builds the Meilisearch single-index path (`/indexes/<index>`).
+- `pub fun MeiliDocumentsPath(index: String) -> Result[String,SearchError]` — Builds the Meilisearch documents collection path (`/indexes/<index>/documents`).
+- `pub fun MeiliDocumentPath(index: String, id: String) -> Result[String,SearchError]` — Builds the Meilisearch single-document path (`/indexes/<index>/documents/<id>`).
+- `pub fun MeiliSearchPath(index: String) -> Result[String,SearchError]` — Builds the Meilisearch search path (`/indexes/<index>/search`).
+- `pub fun BuildMeiliCreateIndexBody(index: String, primaryKey: String) -> Result[String,SearchError]` — Encodes a Meilisearch `POST /indexes` JSON body.
+- `pub fun BuildMeiliQueryBody(q: SearchQuery) -> Result[String,SearchError]` — Encodes a Meilisearch `POST /indexes/<index>/search` JSON query body.
+- `pub fun BuildMeiliDocsBody(docsJson: List[String]) -> Result[String,SearchError]` — Encodes a Meilisearch batch document payload (`[doc1,doc2,...]`).
+- `pub fun ParseMeiliSearchResponse(raw: String) -> Result[SearchResult,SearchError]` — Parses a Meilisearch `POST /indexes/<index>/search` JSON response.
+- `pub fun ParseMeiliDocResponse(raw: String, fallbackId: String) -> Result[SearchHit,SearchError]` — Parses a Meilisearch `GET /indexes/<index>/documents/<id>` JSON response.
+- `pub enum SearchBackend { Meilisearch Elasticsearch }` — Target search engine protocol backend.
+- `pub struct SearchConfig { pub backend: SearchBackend pub baseUrl: String pub apiKey: String pub basicUser: String pub basicPass: String pub timeoutMs: I64 pub maxResponseBytes: I64 }` — Client configuration shared by Meilisearch v1 and Elasticsearch / OpenSearch 8.x.
+- `pub struct SearchQuery { pub query: String pub limit: I64 pub offset: I64 pub filter: String pub sort: List[String] }` — Unified search request parameters.
+- `pub struct SearchHit { pub id: String pub score: F64 pub sourceJson: String }` — One returned document hit from `Search` or `GetDoc`.
+- `pub struct SearchResult { pub hits: List[SearchHit] pub total: I64 pub tookMs: I64 }` — Unified search response envelope.
+- `pub const DEFAULT_JSON_MAX_DEPTH: I64`
+- `pub fun ValidateIndex(index: String) -> Result[Unit,SearchError]` — Validates a search index name, rejecting empty values, path traversal, separators, and controls.
+- `pub fun ValidateId(id: String) -> Result[Unit,SearchError]` — Validates a document ID, rejecting empty values, path traversal, separators, and controls.
+- `pub fun ValidateAuthValue(label: String, s: String) -> Result[Unit,SearchError]` — Validates that `s` contains no CR, LF, or NUL bytes (for header/auth fields).
+- `pub fun ValidateBaseUrl(rawUrl: String) -> Result[String,SearchError]` — Validates and normalizes `baseUrl` (allows only `http://` or `https://` with a non-empty host).
+- `pub fun ValidateConfig(cfg: SearchConfig) -> Result[String,SearchError]` — Validates a `SearchConfig` and returns the normalized `baseUrl`.
+- `pub fun ValidateQuery(q: SearchQuery) -> Result[Unit,SearchError]` — Validates query bounds before encoding a search request.
+- `pub fun EncodePathSegment(seg: String) -> String` — Percent-encodes a single URL path segment after validation.
+- `pub fun ParseJsonBounded(raw: String) -> Result[json.JsonValue,SearchError]` — Parses JSON with duplicate-key rejection and a bounded nesting depth.
+- `pub fun AppendJsonString(var sb: StringBuilder, s: String)` — Appends a quoted, RFC 8259 escaped JSON string directly into `sb`.
+- `pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Result[Unit,SearchError]` — Appends a single JSON document trimmed to one line (safe for NDJSON `_bulk`).
+- `pub fun JsonReadId(obj: json.JsonValue, key: String) -> String` — Reads a document ID field as a string, accepting either JSON string or integer values.
+- `pub fun JsonReadScore(obj: json.JsonValue, key: String) -> F64` — Reads a score field as `F64`, accepting JSON float or integer values (defaults to `0.0`).
+
