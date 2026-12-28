@@ -209,8 +209,8 @@ pub fun EncodePathSegment(seg: String) -> String {
 }
 
 /// Parses JSON with duplicate-key rejection and a bounded nesting depth.
-pub fun ParseJsonBounded(raw: String) -> json.JsonValue ! SearchError {
-	match json.ParseWith(raw, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: DEFAULT_JSON_MAX_DEPTH }) {
+pub fun ParseJsonBounded(raw: String) -> json.Value ! SearchError {
+	match json.ParseWith(raw, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: DEFAULT_JSON_MAX_DEPTH }) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(SearchError.New(.Parse, "invalid JSON response: " + e.ToString()))
 	}
@@ -231,9 +231,9 @@ pub fun AppendJsonString(var sb: StringBuilder, s: String) {
 				sb.AppendSlice(bytes[start..i])
 			}
 			if b == b'"' {
-				sb.Append("\\\"")
+				sb.Append(#"\""#)
 			} else if b == b'\\' {
-				sb.Append("\\\\")
+				sb.Append(#"\\"#)
 			} else if b == 0x08u8 {
 				sb.Append("\\b")
 			} else if b == 0x0cu8 {
@@ -246,7 +246,7 @@ pub fun AppendJsonString(var sb: StringBuilder, s: String) {
 				sb.Append("\\t")
 			} else {
 				sb.Append("\\u00")
-				sb.AppendByte(HEX_DIGITS[(b >> 4 & 0x0fu8) as I64])
+				sb.AppendByte(HEX_DIGITS[((b >> 4) & 0x0fu8) as I64])
 				sb.AppendByte(HEX_DIGITS[(b & 0x0fu8) as I64])
 			}
 			start = i + 1
@@ -310,7 +310,7 @@ pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Unit ! Searc
 }
 
 /// Reads a document ID field as a string, accepting either JSON string or integer values.
-pub fun JsonReadId(obj: json.JsonValue, key: String) -> String {
+pub fun JsonReadId(obj: json.Value, key: String) -> String {
 	match obj.GetStr(key) {
 		.Some(s) => s
 		.None => {
@@ -323,7 +323,7 @@ pub fun JsonReadId(obj: json.JsonValue, key: String) -> String {
 }
 
 /// Reads a score field as `F64`, accepting JSON float or integer values (defaults to `0.0`).
-pub fun JsonReadScore(obj: json.JsonValue, key: String) -> F64 {
+pub fun JsonReadScore(obj: json.Value, key: String) -> F64 {
 	match obj.GetFloat(key) {
 		.Some(f) => f
 		.None => {

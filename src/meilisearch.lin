@@ -40,10 +40,10 @@ pub fun BuildMeiliCreateIndexBody(index: String, primaryKey: String) -> String !
 		try ValidateAuthValue("primaryKey", primaryKey)
 	}
 	var sb = StringBuilder.WithCapacity(index.Len() + primaryKey.Len() + 32)
-	sb.Append("{\"uid\":")
+	sb.Append(#"{"uid":"#)
 	AppendJsonString(var sb, index)
 	if primaryKey.Len() > 0 {
-		sb.Append(",\"primaryKey\":")
+		sb.Append(#","primaryKey":"#)
 		AppendJsonString(var sb, primaryKey)
 	}
 	sb.AppendByte(b'}')
@@ -58,18 +58,18 @@ pub fun BuildMeiliQueryBody(q: SearchQuery) -> String ! SearchError {
 		cap += q.sort.Len() * 24
 	}
 	var sb = StringBuilder.WithCapacity(cap)
-	sb.Append("{\"q\":")
+	sb.Append(#"{"q":"#)
 	AppendJsonString(var sb, q.query)
-	sb.Append(",\"limit\":")
+	sb.Append(#","limit":"#)
 	sb.AppendI64(q.limit)
-	sb.Append(",\"offset\":")
+	sb.Append(#","offset":"#)
 	sb.AppendI64(q.offset)
 	if q.filter.Len() > 0 {
-		sb.Append(",\"filter\":")
+		sb.Append(#","filter":"#)
 		AppendJsonString(var sb, q.filter)
 	}
 	if q.sort.Len() > 0 {
-		sb.Append(",\"sort\":[")
+		sb.Append(#","sort":["#)
 		var i: I64 = 0
 		for i < q.sort.Len() {
 			if i > 0 {
@@ -92,7 +92,7 @@ pub fun BuildMeiliDocsBody(docsJson: List[String]) -> String ! SearchError {
 		total += docsJson[i].Len() + 1
 		i += 1
 	}
-	var sb = StringBuilder.WithCapacity(total)
+	let sb = StringBuilder.WithCapacity(total)
 	sb.AppendByte(b'[')
 	i = 0
 	for i < docsJson.Len() {
@@ -149,6 +149,10 @@ pub fun ParseMeiliDocResponse(raw: String, fallbackId: String) -> SearchHit ! Se
 		return .Err(SearchError.New(.Parse, "Meilisearch document response must be a JSON object"))
 	}
 	let parsedId = JsonReadId(root, "id")
-	let id = if parsedId.Len() > 0 { parsedId } else { fallbackId }
+	let id = if parsedId.Len() > 0 {
+		parsedId
+	} else {
+		fallbackId
+	}
 	.Ok(SearchHit{ id: id; score: 0.0; sourceJson: raw.Trim() })
 }

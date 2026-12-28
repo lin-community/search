@@ -7,7 +7,9 @@ import std.testing
 
 fun FindHeaderEnd(buf: List[U8]) -> I64 {
 	let n = buf.Len()
-	if n < 4 { return -1 }
+	if n < 4 {
+		return -1
+	}
 	var i: I64 = 0
 	for i + 3 < n {
 		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
@@ -26,10 +28,16 @@ fun ReadHttpReq(var s: net.TcpStream) -> struct(String, String) ! String {
 			.Ok(k) => k
 			.Err(e) => return .Err(e.ToString())
 		}
-		if n == 0 { return .Err("eof") }
+		if n == 0 {
+			return .Err("eof")
+		}
 		headerEnd = FindHeaderEnd(buf)
-		if headerEnd >= 0 { break }
-		if buf.Len() > 65536 { return .Err("headers too large") }
+		if headerEnd >= 0 {
+			break
+		}
+		if buf.Len() > 65536 {
+			return .Err("headers too large")
+		}
 	}
 	let head = String.FromBytes(buf.AsSlice()[0..headerEnd])
 	var contentLen: I64 = 0
@@ -53,9 +61,15 @@ fun ReadHttpReq(var s: net.TcpStream) -> struct(String, String) ! String {
 			.Ok(k) => k
 			.Err(e) => return .Err(e.ToString())
 		}
-		if n == 0 { return .Err("eof body") }
+		if n == 0 {
+			return .Err("eof body")
+		}
 	}
-	let body = if contentLen > 0 { String.FromBytes(buf.AsSlice()[headerEnd + 4..total]) } else { "" }
+	let body = if contentLen > 0 {
+		String.FromBytes(buf.AsSlice()[headerEnd + 4..total])
+	} else {
+		""
+	}
 	.Ok(.(head, body))
 }
 
@@ -98,87 +112,89 @@ fun HandleMockSearch(head: String, body: String) -> struct(I64, String, String) 
 	let reqLine = head.Split("\r\n")[0]
 	let parts = reqLine.Split(" ")
 	if parts.Len() < 2 {
-		return .(400, "Bad Request", "{\"error\":\"bad request line\"}")
+		return .(400, "Bad Request", #"{"error":"bad request line"}"#)
 	}
 	let method = parts[0]
 	let path = parts[1]
 	let auth = ReqHeader(head, "Authorization")
 
 	if path.Contains("auth-401") {
-		return .(401, "Unauthorized", "{\"message\":\"invalid api key\"}")
+		return .(401, "Unauthorized", #"{"message":"invalid api key"}"#)
 	}
 	if path.Contains("auth-403") {
-		return .(403, "Forbidden", "{\"message\":\"forbidden\"}")
+		return .(403, "Forbidden", #"{"message":"forbidden"}"#)
 	}
-	if path.Contains("big-resp") { return .(200, "OK", "x".Repeat(2048)) }
+	if path.Contains("big-resp") {
+		return .(200, "OK", "x".Repeat(2048))
+	}
 	if path.Contains("redirect-me") {
-		return .(302, "Found", "{\"redirect\":true}")
+		return .(302, "Found", #"{"redirect":true}"#)
 	}
 
 	// Meilisearch v1 routes
 	if method == "POST" && path == "/indexes" {
 		if auth != "Bearer meili-secret" {
-			return .(401, "Unauthorized", "{\"message\":\"missing bearer\"}")
+			return .(401, "Unauthorized", #"{"message":"missing bearer"}"#)
 		}
-		return .(202, "Accepted", "{\"taskUid\":1,\"status\":\"enqueued\"}")
+		return .(202, "Accepted", #"{"taskUid":1,"status":"enqueued"}"#)
 	}
 	if method == "DELETE" && path == "/indexes/books" {
-		return .(202, "Accepted", "{\"taskUid\":2,\"status\":\"enqueued\"}")
+		return .(202, "Accepted", #"{"taskUid":2,"status":"enqueued"}"#)
 	}
 	if method == "POST" && path == "/indexes/books/documents" {
 		if !body.StartsWith("[") {
-			return .(400, "Bad Request", "{\"message\":\"expected array\"}")
+			return .(400, "Bad Request", #"{"message":"expected array"}"#)
 		}
-		return .(202, "Accepted", "{\"taskUid\":3,\"status\":\"enqueued\"}")
+		return .(202, "Accepted", #"{"taskUid":3,"status":"enqueued"}"#)
 	}
 	if method == "POST" && path == "/indexes/books/search" {
-		if !body.Contains("\"q\":\"") {
-			return .(400, "Bad Request", "{\"message\":\"missing q\"}")
+		if !body.Contains(#""q":""#) {
+			return .(400, "Bad Request", #"{"message":"missing q"}"#)
 		}
-		return .(200, "OK", "{\"hits\":[{\"id\":\"1\",\"title\":\"Lin Guide\",\"_rankingScore\":0.91}],\"totalHits\":1,\"processingTimeMs\":2}")
+		return .(200, "OK", #"{"hits":[{"id":"1","title":"Lin Guide","_rankingScore":0.91}],"totalHits":1,"processingTimeMs":2}"#)
 	}
 	if method == "GET" && path == "/indexes/books/documents/1" {
-		return .(200, "OK", "{\"id\":\"1\",\"title\":\"Lin Guide\"}")
+		return .(200, "OK", #"{"id":"1","title":"Lin Guide"}"#)
 	}
 	if method == "GET" && path == "/indexes/books/documents/missing" {
-		return .(404, "Not Found", "{\"message\":\"document not found\"}")
+		return .(404, "Not Found", #"{"message":"document not found"}"#)
 	}
 	if method == "DELETE" && path == "/indexes/books/documents/1" {
-		return .(202, "Accepted", "{\"taskUid\":4,\"status\":\"enqueued\"}")
+		return .(202, "Accepted", #"{"taskUid":4,"status":"enqueued"}"#)
 	}
 
 	// Elasticsearch / OpenSearch 8.x routes
 	if method == "PUT" && path == "/articles" {
 		if !auth.StartsWith("Basic ") {
-			return .(401, "Unauthorized", "{\"error\":\"basic auth required\"}")
+			return .(401, "Unauthorized", #"{"error":"basic auth required"}"#)
 		}
-		return .(200, "OK", "{\"acknowledged\":true}")
+		return .(200, "OK", #"{"acknowledged":true}"#)
 	}
 	if method == "DELETE" && path == "/articles" {
-		return .(200, "OK", "{\"acknowledged\":true}")
+		return .(200, "OK", #"{"acknowledged":true}"#)
 	}
 	if method == "POST" && path == "/articles/_bulk" {
 		if body.Contains("fail-bulk") {
-			return .(200, "OK", "{\"took\":3,\"errors\":true,\"items\":[{\"index\":{\"status\":400,\"error\":{\"reason\":\"bad field\"}}}]}")
+			return .(200, "OK", #"{"took":3,"errors":true,"items":[{"index":{"status":400,"error":{"reason":"bad field"}}}]}"#)
 		}
-		if !body.Contains("{\"index\":{\"_index\":\"articles\"}}") {
-			return .(400, "Bad Request", "{\"error\":\"bad ndjson\"}")
+		if !body.Contains(#"{"index":{"_index":"articles"}}"#) {
+			return .(400, "Bad Request", #"{"error":"bad ndjson"}"#)
 		}
-		return .(200, "OK", "{\"took\":4,\"errors\":false,\"items\":[]}")
+		return .(200, "OK", #"{"took":4,"errors":false,"items":[]}"#)
 	}
 	if method == "POST" && path == "/articles/_search" {
-		return .(200, "OK", "{\"took\":5,\"hits\":{\"total\":{\"value\":2,\"relation\":\"eq\"},\"hits\":[{\"_id\":\"a1\",\"_score\":1.75,\"_source\":{\"title\":\"ES One\"}},{\"_id\":\"a2\",\"_score\":1.1,\"_source\":{\"title\":\"ES Two\"}}]}}")
+		return .(200, "OK", #"{"took":5,"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_id":"a1","_score":1.75,"_source":{"title":"ES One"}},{"_id":"a2","_score":1.1,"_source":{"title":"ES Two"}}]}}"#)
 	}
 	if method == "GET" && path == "/articles/_doc/a1" {
-		return .(200, "OK", "{\"_index\":\"articles\",\"_id\":\"a1\",\"found\":true,\"_source\":{\"title\":\"ES One\"}}")
+		return .(200, "OK", #"{"_index":"articles","_id":"a1","found":true,"_source":{"title":"ES One"}}"#)
 	}
 	if method == "GET" && path == "/articles/_doc/missing" {
-		return .(404, "Not Found", "{\"_index\":\"articles\",\"_id\":\"missing\",\"found\":false}")
+		return .(404, "Not Found", #"{"_index":"articles","_id":"missing","found":false}"#)
 	}
 	if method == "DELETE" && path == "/articles/_doc/a1" {
-		return .(200, "OK", "{\"result\":\"deleted\"}")
+		return .(200, "OK", #"{"result":"deleted"}"#)
 	}
-	.(404, "Not Found", "{\"error\":\"unknown route: " + path + "\"}")
+	.(404, "Not Found", #"{"error":"unknown route: "# + path + "\"}")
 }
 
 fun RunMockServer(listener: net.TcpListener, expectedReqs: I64) -> Bool {
@@ -301,11 +317,11 @@ fun TestMeilisearchEndToEnd(t: ^testing.Test) {
 				.Ok(_) => .()
 				.Err(e) => t.Fail("CreateIndex failed: " + e.ToString())
 			}
-			match client.IndexDocs("books", ["{\"id\":\"1\",\"title\":\"Lin Guide\"}"]) {
+			match client.IndexDocs("books", [#"{"id":"1","title":"Lin Guide"}"#]) {
 				.Ok(_) => .()
 				.Err(e) => t.Fail("IndexDocs failed: " + e.ToString())
 			}
-			match client.Bulk("books", ["{\"id\":\"2\",\"title\":\"Lin Cookbook\"}"]) {
+			match client.Bulk("books", [#"{"id":"2","title":"Lin Cookbook"}"#]) {
 				.Ok(_) => .()
 				.Err(e) => t.Fail("Bulk failed: " + e.ToString())
 			}
@@ -353,9 +369,9 @@ fun TestElasticsearchEndToEndAndErrors(t: ^testing.Test) {
 	}))
 
 	t.AssertOk(client.CreateIndex("articles"))
-	t.AssertOk(client.IndexDocs("articles", ["{\"title\":\"ES One\"}"]))
-	t.AssertOk(client.Bulk("articles", ["{\"title\":\"ES Two\"}"]))
-	t.Equal(t.AssertErr(client.Bulk("articles", ["{\"title\":\"fail-bulk\"}"])).kind, SearchErrorKind.Http)
+	t.AssertOk(client.IndexDocs("articles", [#"{"title":"ES One"}"#]))
+	t.AssertOk(client.Bulk("articles", [#"{"title":"ES Two"}"#]))
+	t.Equal(t.AssertErr(client.Bulk("articles", [#"{"title":"fail-bulk"}"#])).kind, SearchErrorKind.Http)
 
 	let res = t.AssertOk(client.Search("articles", SearchQuery{ query: "es"; limit: 5 }))
 	t.Equal(res.total, 2)

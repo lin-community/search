@@ -40,7 +40,11 @@ fun TruncateSnippet(s: String) -> String {
 
 fun MapHttpStatus(status: I64, bodyText: String) -> SearchError {
 	let detail = TruncateSnippet(bodyText)
-	let msg = if detail.Len() > 0 { "HTTP " + status.ToString() + ": " + detail } else { "HTTP " + status.ToString() }
+	let msg = if detail.Len() > 0 {
+		"HTTP " + status.ToString() + ": " + detail
+	} else {
+		"HTTP " + status.ToString()
+	}
 	if status == 401 || status == 403 {
 		SearchError.WithStatus(.Auth, status, msg)
 	} else if status == 404 {
@@ -121,7 +125,9 @@ def SearchClient {
 	/// Indexes a batch of JSON document strings into `index`.
 	pub fun IndexDocs(self, index: String, docsJson: List[String]) -> Unit ! SearchError {
 		try ValidateIndex(index)
-		if docsJson.Len() == 0 { return .Ok(.()) }
+		if docsJson.Len() == 0 {
+			return .Ok(.())
+		}
 		match self.cfg.backend {
 			.Meilisearch => {
 				let path = try MeiliDocumentsPath(index)
@@ -138,7 +144,9 @@ def SearchClient {
 	/// Uses `POST /indexes/<index>/documents` on Meilisearch and NDJSON `POST /<index>/_bulk` on Elasticsearch.
 	pub fun Bulk(self, index: String, docsJson: List[String]) -> Unit ! SearchError {
 		try ValidateIndex(index)
-		if docsJson.Len() == 0 { return .Ok(.()) }
+		if docsJson.Len() == 0 {
+			return .Ok(.())
+		}
 		match self.cfg.backend {
 			.Meilisearch => {
 				let path = try MeiliDocumentsPath(index)
@@ -228,7 +236,9 @@ def SearchClient {
 			return .Err(SearchError.New(.LimitExceeded, "response body exceeds maxResponseBytes"))
 		}
 		let text = resp.Text()
-		if !resp.Ok() { return .Err(MapHttpStatus(resp.status, text)) }
+		if !resp.Ok() {
+			return .Err(MapHttpStatus(resp.status, text))
+		}
 		.Ok(text)
 	}
 }

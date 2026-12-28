@@ -36,34 +36,34 @@ pub fun BuildEsQueryBody(q: SearchQuery) -> String ! SearchError {
 		cap += q.sort.Len() * 32
 	}
 	var sb = StringBuilder.WithCapacity(cap)
-	sb.Append("{\"from\":")
+	sb.Append(#"{"from":"#)
 	sb.AppendI64(q.offset)
-	sb.Append(",\"size\":")
+	sb.Append(#","size":"#)
 	sb.AppendI64(q.limit)
-	sb.Append(",\"query\":")
+	sb.Append(#","query":"#)
 	let hasQuery = q.query.Len() > 0
 	let hasFilter = q.filter.Len() > 0
 	if hasFilter {
-		sb.Append("{\"bool\":{\"must\":")
+		sb.Append(#"{"bool":{"must":"#)
 		if hasQuery {
-			sb.Append("{\"multi_match\":{\"query\":")
+			sb.Append(#"{"multi_match":{"query":"#)
 			AppendJsonString(var sb, q.query)
 			sb.Append("}}")
 		} else {
-			sb.Append("{\"match_all\":{}}")
+			sb.Append(#"{"match_all":{}}"#)
 		}
-		sb.Append(",\"filter\":{\"query_string\":{\"query\":")
+		sb.Append(#","filter":{"query_string":{"query":"#)
 		AppendJsonString(var sb, q.filter)
 		sb.Append("}}}}")
 	} else if hasQuery {
-		sb.Append("{\"multi_match\":{\"query\":")
+		sb.Append(#"{"multi_match":{"query":"#)
 		AppendJsonString(var sb, q.query)
 		sb.Append("}}")
 	} else {
-		sb.Append("{\"match_all\":{}}")
+		sb.Append(#"{"match_all":{}}"#)
 	}
 	if q.sort.Len() > 0 {
-		sb.Append(",\"sort\":[")
+		sb.Append(#","sort":["#)
 		var i: I64 = 0
 		for i < q.sort.Len() {
 			if i > 0 {
@@ -73,10 +73,12 @@ pub fun BuildEsQueryBody(q: SearchQuery) -> String ! SearchError {
 			let colon = rawSort.IndexOf(":") ?? -1
 			if colon > 0 {
 				let field = String.FromBytes(rawSort.Bytes()[0..colon]).Trim()
-				let order = String.FromBytes(rawSort.Bytes()[colon + 1..rawSort.Len()]).Trim().ToAsciiLower()
+				let order = String.FromBytes(rawSort.Bytes()[colon + 1..rawSort.Len()])
+					.Trim()
+					.ToAsciiLower()
 				sb.AppendByte(b'{')
 				AppendJsonString(var sb, field)
-				sb.Append(":{\"order\":")
+				sb.Append(#":{"order":"#)
 				AppendJsonString(var sb, if order == "asc" { "asc" } else { "desc" })
 				sb.Append("}}")
 			} else {
@@ -102,7 +104,7 @@ pub fun BuildEsBulkBody(index: String, docsJson: List[String]) -> String ! Searc
 	}
 	var sb = StringBuilder.WithCapacity(estCap)
 	var actionSb = StringBuilder.WithCapacity(index.Len() + 32)
-	actionSb.Append("{\"index\":{\"_index\":")
+	actionSb.Append(#"{"index":{"_index":"#)
 	AppendJsonString(var actionSb, index)
 	actionSb.Append("}}\n")
 	let actionLine = actionSb.Build()
@@ -118,13 +120,17 @@ pub fun BuildEsBulkBody(index: String, docsJson: List[String]) -> String ! Searc
 
 /// Checks an Elasticsearch `_bulk` JSON response and surfaces partial item failures.
 pub fun CheckEsBulkResponse(raw: String) -> Unit ! SearchError {
-	if raw.Trim().Len() == 0 { return .Ok(.()) }
+	if raw.Trim().Len() == 0 {
+		return .Ok(.())
+	}
 	let root = try ParseJsonBounded(raw)
 	if root.AsObj() == .None {
 		return .Err(SearchError.New(.Parse, "Elasticsearch bulk response must be a JSON object"))
 	}
 	let hasErrors = root.GetBool("errors") ?? false
-	if !hasErrors { return .Ok(.()) }
+	if !hasErrors {
+		return .Ok(.())
+	}
 	var reason = "one or more bulk operations failed"
 	if let .Some(items) = root.GetArr("items") {
 		var i: I64 = 0
@@ -205,7 +211,11 @@ pub fun ParseEsDocResponse(raw: String, fallbackId: String) -> SearchHit ! Searc
 		}
 	}
 	let parsedId = JsonReadId(root, "_id")
-	let id = if parsedId.Len() > 0 { parsedId } else { fallbackId }
+	let id = if parsedId.Len() > 0 {
+		parsedId
+	} else {
+		fallbackId
+	}
 	let sourceJson = match root.Get("_source") {
 		.Some(src) => src.Stringify()
 		.None => "{}"
