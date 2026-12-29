@@ -310,3 +310,62 @@ fun TestBoundedJsonAndLargePayloadStress(t: ^testing.Test) {
 	t.Equal(esRes.hits[0].id, "e-0")
 	t.Equal(esRes.hits[499].id, "e-499")
 }
+
+@Test
+fun TestStreamingParserEdgeUnicodeAndReusableIntoApis(t: ^testing.Test) {
+	// Reusable ParseMeiliSearchResponseInto & ParseEsSearchResponseInto.
+	let hitsBuf = List[SearchHit].WithCapacity(16)
+	let m1 = #"{"hits":[{"id":"doc-\u0041\uD83D\uDE00","title":"Hello \"Lin\"","_rankingScore":0.925}],"totalHits":1,"processingTimeMs":2}"#
+	let mr1 = t.AssertOk(ParseMeiliSearchResponseInto(m1, hitsBuf))
+	t.Equal(mr1.hits.Len(), 1)
+	t.Equal(mr1.hits[0].id, "doc-A😀")
+	t.Assert(mr1.hits[0].score > 0.92 && mr1.hits[0].score < 0.93)
+
+	// Reusing hitsBuf clears prior hits cleanly.
+	let e1 = #"{"took":4,"hits":{"total":{"value":1},"hits":[{"_id":"es-\"1\"","_score":3,"_source":{"k":"v","arr":[1,true,null]}}]}}"#
+	let er1 = t.AssertOk(ParseEsSearchResponseInto(e1, hitsBuf))
+	t.Equal(er1.hits.Len(), 1)
+	t.Equal(er1.hits[0].id, #"es-"1""#)
+	t.Equal(er1.hits[0].score, 3.0)
+	t.Equal(er1.hits[0].sourceJson, #"{"k":"v","arr":[1,true,null]}"#)
+
+	// Reject duplicate keys inside hit objects and nested _source (both <=8 and >8 keys).
+	let dupHit = #"{"hits":[{"id":"1","id":"2"}]}"#
+	t.Equal(t.AssertErr(ParseMeiliSearchResponse(dupHit)).kind, SearchErrorKind.Parse)
+	let dupSource = #"{"took":1,"hits":{"total":1,"hits":[{"_id":"1","_source":{"a":1,"a":2}}]}}"#
+	t.Equal(t.AssertErr(ParseEsSearchResponse(dupSource)).kind, SearchErrorKind.Parse)
+	let dupMany = #"{"took":1,"hits":{"total":1,"hits":[{"_id":"1","_source":{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k2":99}}]}}"#
+	t.Equal(t.AssertErr(ParseEsSearchResponse(dupMany)).kind, SearchErrorKind.Parse)
+
+	// Reject escaped duplicate keys ("a" vs "\u0061").
+	let dupEsc = #"{"hits":[{"a":1,"\u0061":2}]}"#
+	t.Equal(t.AssertErr(ParseMeiliSearchResponse(dupEsc)).kind, SearchErrorKind.Parse)
+
+	// Reject malformed JSON: trailing garbage, control char, depth > 64, unpaired surrogate, leading zero.
+	let badPayloads: List[String] = [
+		#"{"hits":[]} trailing"#,
+		"{\"hits\":[{\"id\":\"bad\tctrl\"}]}",
+		#"{"hits":[{"id":"\uD800"}]}"#,
+		#"{"hits":[],"totalHits":01}"#,
+		#"{"hits":[{"a":"# + "[".Repeat(64) + "]".Repeat(64) + "}]}",
+	]
+	for bad in badPayloads {
+		t.Equal(t.AssertErr(ParseMeiliSearchResponse(bad)).kind, SearchErrorKind.Parse)
+	}
+
+	// Reusable StringBuilder Into encoders.
+	var sb = StringBuilder.WithCapacity(128)
+	t.AssertOk(BuildMeiliQueryBodyInto(var sb, SearchQuery{ query: "lin"; limit: 5; offset: 1 }))
+	t.Equal(sb.Build(), #"{"q":"lin","limit":5,"offset":1}"#)
+
+	var sb2 = StringBuilder.WithCapacity(128)
+	t.AssertOk(BuildEsQueryBodyInto(var sb2, SearchQuery{ query: ""; limit: 10; offset: 0 }))
+	t.Equal(sb2.Build(), #"{"from":0,"size":10,"query":{"match_all":{}}}"#)
+
+	var sb3 = StringBuilder.WithCapacity(128)
+	let docs: List[String] = [#"{"id":"1"}"#, #"{"id":"2"}"#]
+	t.AssertOk(BuildEsBulkBodyInto(var sb3, "idx", docs.AsSlice()))
+	let bulkOut = sb3.Build()
+	t.Assert(bulkOut.Contains(#"{"index":{"_index":"idx"}}"#))
+	t.Assert(bulkOut.Contains(#"{"id":"2"}"#))
+}

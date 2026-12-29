@@ -54,33 +54,23 @@ pub fun BuildMeiliFacetQueryBody(q: MeiliFacetQuery) -> String ! SearchError {
 	.Ok(sb.Build())
 }
 
-/// Parses a Meilisearch search response including `facetDistribution`.
+/// Parses a Meilisearch search response including `facetDistribution` in a single JSON parse pass.
 pub fun ParseMeiliFacetResponse(raw: String) -> MeiliFacetResult ! SearchError {
-	let result = try ParseMeiliSearchResponse(raw)
 	let root = try ParseJsonBounded(raw)
+	let result = try ParseMeiliSearchResponseFromRoot(root)
 	let dist: Map[String, Map[String, I64]] = [:]
 	if let .Some(fdVal) = root.Get("facetDistribution") {
 		if let .Some(fdObj) = fdVal.AsObj() {
-			let facetKeys = fdObj.Keys()
-			var i: I64 = 0
-			for i < facetKeys.Len() {
-				let fk = facetKeys[i]
-				if let .Some(bucketVal) = fdObj.Get(fk) {
-					if let .Some(bucketObj) = bucketVal.AsObj() {
-						let counts: Map[String, I64] = [:]
-						let valKeys = bucketObj.Keys()
-						var j: I64 = 0
-						for j < valKeys.Len() {
-							let vk = valKeys[j]
-							if let .Some(cnt) = bucketVal.GetInt(vk) {
-								counts.Set(vk, cnt)
-							}
-							j += 1
+			for fk, bucketVal in fdObj {
+				if let .Some(bucketObj) = bucketVal.AsObj() {
+					let counts: Map[String, I64] = [:]
+					for vk, cntVal in bucketObj {
+						if let .Some(cnt) = cntVal.AsInt() {
+							counts.Set(vk, cnt)
 						}
-						dist.Set(fk, counts)
 					}
+					dist.Set(fk, counts)
 				}
-				i += 1
 			}
 		}
 	}

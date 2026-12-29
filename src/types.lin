@@ -216,7 +216,7 @@ pub fun ParseJsonBounded(raw: String) -> json.Value ! SearchError {
 	}
 }
 
-/// Appends a quoted, RFC 8259 escaped JSON string directly into `sb`.
+/// Appends a quoted, RFC 8259 escaped JSON string directly into `sb` using SIMD scan.
 pub fun AppendJsonString(var sb: StringBuilder, s: String) {
 	sb.AppendByte(b'"')
 	let bytes = s.Bytes()
@@ -224,34 +224,35 @@ pub fun AppendJsonString(var sb: StringBuilder, s: String) {
 	var start: I64 = 0
 	var i: I64 = 0
 	for i < n {
-		let b = bytes[i]
-		let needsEsc = b == b'"' || b == b'\\' || b < 0x20u8
-		if needsEsc {
-			if i > start {
-				sb.AppendSlice(bytes[start..i])
-			}
-			if b == b'"' {
-				sb.Append(#"\""#)
-			} else if b == b'\\' {
-				sb.Append(#"\\"#)
-			} else if b == 0x08u8 {
-				sb.Append("\\b")
-			} else if b == 0x0cu8 {
-				sb.Append("\\f")
-			} else if b == b'\n' {
-				sb.Append("\\n")
-			} else if b == b'\r' {
-				sb.Append("\\r")
-			} else if b == b'\t' {
-				sb.Append("\\t")
-			} else {
-				sb.Append("\\u00")
-				sb.AppendByte(HEX_DIGITS[((b >> 4) & 0x0fu8) as I64])
-				sb.AppendByte(HEX_DIGITS[(b & 0x0fu8) as I64])
-			}
-			start = i + 1
+		let next = FindJsonEscapeOrQuote(bytes, i, n)
+		if next >= n {
+			break
 		}
-		i += 1
+		if next > start {
+			sb.AppendSlice(bytes[start..next])
+		}
+		let b = bytes[next]
+		if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == 0x08u8 {
+			sb.Append("\\b")
+		} else if b == 0x0cu8 {
+			sb.Append("\\f")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.Append("\\u00")
+			sb.AppendByte(HEX_DIGITS[((b >> 4) & 0x0fu8) as I64])
+			sb.AppendByte(HEX_DIGITS[(b & 0x0fu8) as I64])
+		}
+		start = next + 1
+		i = start
 	}
 	if start < n {
 		sb.AppendSlice(bytes[start..n])
@@ -264,11 +265,33 @@ pub fun AppendJsonString(var sb: StringBuilder, s: String) {
 /// Outside JSON string literals, raw CR/LF bytes are stripped; inside string literals,
 /// unescaped CR, LF, or NUL bytes are rejected to prevent NDJSON injection.
 pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Unit ! SearchError {
-	let trimmed = doc.Trim()
-	if trimmed.Len() == 0 {
+	let raw = doc.Bytes()
+	var lo: I64 = 0
+	var hi = raw.Len()
+	for lo < hi && (raw[lo] == b' ' || raw[lo] == b'\t' || raw[lo] == b'\n' || raw[lo] == b'\r') {
+		lo += 1
+	}
+	for hi > lo && (raw[hi - 1] == b' ' || raw[hi - 1] == b'\t' || raw[hi - 1] == b'\n' || raw[hi - 1] == b'\r') {
+		hi -= 1
+	}
+	if lo >= hi {
 		return .Err(SearchError.New(.Parse, "document JSON must not be empty"))
 	}
-	let bytes = trimmed.Bytes()
+	let bytes = raw[lo..hi]
+	let status = ClassifySingleLineJson(bytes)
+	if status == 0 {
+		sb.AppendSlice(bytes)
+		return .Ok(.())
+	}
+	if status == -1 {
+		return .Err(SearchError.New(.Parse, "document JSON string contains unescaped control byte"))
+	}
+	if status == -2 {
+		return .Err(SearchError.New(.Parse, "document JSON contains NUL byte"))
+	}
+	if status == -3 {
+		return .Err(SearchError.New(.Parse, "document JSON has unterminated string literal"))
+	}
 	let n = bytes.Len()
 	var inStr = false
 	var escaped = false
@@ -283,14 +306,10 @@ pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Unit ! Searc
 				escaped = true
 			} else if b == b'"' {
 				inStr = false
-			} else if b == b'\r' || b == b'\n' || b == 0u8 {
-				return .Err(SearchError.New(.Parse, "document JSON string contains unescaped control byte"))
 			}
 		} else {
 			if b == b'"' {
 				inStr = true
-			} else if b == 0u8 {
-				return .Err(SearchError.New(.Parse, "document JSON contains NUL byte"))
 			} else if b == b'\r' || b == b'\n' {
 				if i > segStart {
 					sb.AppendSlice(bytes[segStart..i])
@@ -299,9 +318,6 @@ pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Unit ! Searc
 			}
 		}
 		i += 1
-	}
-	if inStr {
-		return .Err(SearchError.New(.Parse, "document JSON has unterminated string literal"))
 	}
 	if segStart < n {
 		sb.AppendSlice(bytes[segStart..n])

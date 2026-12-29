@@ -1,0 +1,1665 @@
+//! Zero-DOM, `@NoGC` SIMD-accelerated RFC 8259 streaming JSON scanner and direct
+//! search-response extractors for Meilisearch v1 and Elasticsearch / OpenSearch 8.x.
+//!
+//! Preserves strict security invariants: bounded nesting depth (`DEFAULT_JSON_MAX_DEPTH = 64`),
+//! duplicate-key rejection at every object level, and full RFC 8259 syntax validation without
+//! materializing intermediate `json.Value` DOM trees or re-stringifying hit payloads.
+
+import core.bits
+import core.math
+import core.mem
+import std.strings
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	/// `@NoGC` 64-bit SWAR scan finding the first JSON string delimiter or control byte
+	/// (`"`, `\`, or `< 0x20`) in `bytes[start..end]`. Returns `end` if none found.
+	@NoGC
+	@Inline
+	fun FindJsonEscapeOrQuote(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+		var i = start
+		if end - i >= 8 {
+			let limit = end - 8
+			fixed (bytes) {
+				// SAFETY: `start <= i <= end - 8 <= bytes.Len() - 8` while `bytes` is pinned;
+				// `mem.ReadUnaligned[U64]` reads 8 in-bounds bytes.
+				unsafe {
+					let p = bytes.AsPtr()
+					for i <= limit {
+						let w = mem.ReadUnaligned[U64]((p + i) as *U64)
+						let xq = w ^ 0x2222222222222222u64
+						let mq = xq - 0x0101010101010101u64 & ~xq & 0x8080808080808080u64
+						let xs = w ^ 0x5C5C5C5C5C5C5C5Cu64
+						let ms = xs - 0x0101010101010101u64 & ~xs & 0x8080808080808080u64
+						let mc = w - 0x2020202020202020u64 & ~w & 0x8080808080808080u64
+						let m = mq | ms | mc
+						if m != 0u64 {
+							return i + (bits.TrailingZeros64(m) >> 3)
+						}
+						i += 8
+					}
+				}
+			}
+		}
+		for i < end {
+			let b = bytes[i]
+			if b == b'"' || b == b'\\' || b < 0x20u8 {
+				return i
+			}
+			i += 1
+		}
+		end
+	}
+
+	/// `@NoGC` 64-bit SWAR single-pass NDJSON check for `AppendSingleLineJson`:
+	/// - `0`: valid single-line JSON (no CR/LF anywhere, can bulk-append directly)
+	/// - `1`: valid multi-line JSON (has CR/LF outside strings, needs line stripping)
+	/// - `-1`: unescaped CR/LF/NUL inside string literal
+	/// - `-2`: NUL byte outside string literal
+	/// - `-3`: unterminated string literal
+	@NoGC
+	fun ClassifySingleLineJson(bytes: Slice[U8]) -> I64 {
+		let n = bytes.Len()
+		var inStr = false
+		var hasNewlineOutside = false
+		var i: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if inStr {
+				if b == b'\\' {
+					i += 2
+					continue
+				} else if b == b'"' {
+					inStr = false
+				} else if b == b'\r' || b == b'\n' || b == 0u8 {
+					return -1
+				}
+			} else {
+				if b == b'"' {
+					inStr = true
+				} else if b == 0u8 {
+					return -2
+				} else if b == b'\r' || b == b'\n' {
+					hasNewlineOutside = true
+				}
+			}
+			i += 1
+		}
+		if inStr {
+			return -3
+		}
+		if hasNewlineOutside { 1 } else { 0 }
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@NoGC
+	fun FindJsonEscapeOrQuote(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+		var i = start
+		for i < end {
+			let b = bytes[i]
+			if b == b'"' || b == b'\\' || b < 0x20u8 {
+				return i
+			}
+			i += 1
+		}
+		end
+	}
+
+	@NoGC
+	fun ClassifySingleLineJson(bytes: Slice[U8]) -> I64 {
+		let n = bytes.Len()
+		var inStr = false
+		var hasNewlineOutside = false
+		var i: I64 = 0
+		for i < n {
+			let b = bytes[i]
+			if inStr {
+				if b == b'\\' {
+					i += 2
+					continue
+				} else if b == b'"' {
+					inStr = false
+				} else if b == b'\r' || b == b'\n' || b == 0u8 {
+					return -1
+				}
+			} else {
+				if b == b'"' {
+					inStr = true
+				} else if b == 0u8 {
+					return -2
+				} else if b == b'\r' || b == b'\n' {
+					hasNewlineOutside = true
+				}
+			}
+			i += 1
+		}
+		if inStr {
+			return -3
+		}
+		if hasNewlineOutside { 1 } else { 0 }
+	}
+}
+
+@NoGC
+fun SkipJsonWs(bytes: Slice[U8], pos: I64, end: I64) -> I64 {
+	var p = pos
+	for p < end {
+		let b = bytes[p]
+		if b > b' ' {
+			break
+		}
+		if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+			break
+		}
+		p += 1
+	}
+	p
+}
+
+@NoGC
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
+	-1
+}
+
+@NoGC
+fun SpanEqualsBytes(bytes: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
+	let n = end - start
+	if n != lit.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if bytes[start + i] != lit[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SpansEqual(bytes: Slice[U8], s1: I64, s2: I64, n: I64) -> Bool {
+	var i: I64 = 0
+	for i < n {
+		if bytes[s1 + i] != bytes[s2 + i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun ParseI64Span(bytes: Slice[U8], start: I64, end: I64) -> ?I64 {
+	if start >= end {
+		return .None
+	}
+	var i = start
+	var neg = false
+	if bytes[i] == b'-' {
+		neg = true
+		i += 1
+		if i >= end {
+			return .None
+		}
+	}
+	var acc: U64 = 0u64
+	let limit: U64 = if neg {
+		9223372036854775808u64
+	} else {
+		9223372036854775807u64
+	}
+	for i < end {
+		let b = bytes[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as U64
+		if acc > (limit - d) / 10u64 {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	if neg {
+		if acc == 9223372036854775808u64 {
+			return .Some(-9223372036854775807 - 1)
+		}
+		return .Some(-(acc as I64))
+	}
+	.Some(acc as I64)
+}
+
+/// `@NoGC` fast path scanning a JSON string with NO escapes.
+/// Returns `>= 0` (index of closing `"` quote) on fast hit; `-1` if escaped, malformed, or not `"`.
+@NoGC
+@Inline
+fun ScanPlainJsonStringEnd(bytes: Slice[U8], pos: I64, end: I64) -> I64 {
+	if pos >= end || bytes[pos] != b'"' {
+		return -1
+	}
+	let p = FindJsonEscapeOrQuote(bytes, pos + 1, end)
+	if p < end && bytes[p] == b'"' {
+		return p
+	}
+	-1
+}
+
+/// `@NoGC` fast path scanning a valid RFC 8259 JSON number.
+/// Returns `>= 0` (end index, with bit 62 set if float? No — returns end index; caller checks float),
+/// or `-1` on invalid number syntax.
+@NoGC
+fun ScanJsonNumberEnd(bytes: Slice[U8], pos: I64, end: I64) -> I64 {
+	var p = pos
+	if p < end && bytes[p] == b'-' {
+		p += 1
+	}
+	if p >= end {
+		return -1
+	}
+	if bytes[p] == b'0' {
+		p += 1
+		if p < end && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			return -1
+		}
+	} else if bytes[p] >= b'1' && bytes[p] <= b'9' {
+		p += 1
+		for p < end && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	} else {
+		return -1
+	}
+	if p < end && bytes[p] == b'.' {
+		p += 1
+		if p >= end || bytes[p] < b'0' || bytes[p] > b'9' {
+			return -1
+		}
+		for p < end && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	}
+	if p < end && (bytes[p] == b'e' || bytes[p] == b'E') {
+		p += 1
+		if p < end && (bytes[p] == b'+' || bytes[p] == b'-') {
+			p += 1
+		}
+		if p >= end || bytes[p] < b'0' || bytes[p] > b'9' {
+			return -1
+		}
+		for p < end && bytes[p] >= b'0' && bytes[p] <= b'9' {
+			p += 1
+		}
+	}
+	p
+}
+
+/// `@NoGC` fast path skipping & validating a JSON value (including duplicate-key rejection for
+/// objects with `<= 8` unescaped keys and `depth <= DEFAULT_JSON_MAX_DEPTH`).
+/// Returns `>= 0` (end index) on success, or `-1` to fall back to the full error-reporting scanner.
+@NoGC
+fun SkipJsonValueFast(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 {
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return -1
+	}
+	let b = bytes[p0]
+	if b == b'"' {
+		let q = ScanPlainJsonStringEnd(bytes, p0, end)
+		return if q >= 0 { q + 1 } else { -1 }
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		return ScanJsonNumberEnd(bytes, p0, end)
+	}
+	if b == b't' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'r' && bytes[p0 + 2] == b'u' && bytes[p0 + 3] == b'e' {
+			return p0 + 4
+		}
+		return -1
+	}
+	if b == b'f' {
+		if p0 + 5 <= end && bytes[p0 + 1] == b'a' && bytes[p0 + 2] == b'l' &&
+				bytes[p0 + 3] == b's' && bytes[p0 + 4] == b'e' {
+			return p0 + 5
+		}
+		return -1
+	}
+	if b == b'n' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'u' && bytes[p0 + 2] == b'l' && bytes[p0 + 3] == b'l' {
+			return p0 + 4
+		}
+		return -1
+	}
+	if b == b'{' {
+		let nextDepth = depth + 1
+		if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+			return -1
+		}
+		var p = SkipJsonWs(bytes, p0 + 1, end)
+		if p < end && bytes[p] == b'}' {
+			return p + 1
+		}
+		var packed: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+		var cnt: I64 = 0
+		for true {
+			let q = ScanPlainJsonStringEnd(bytes, p, end)
+			if q < 0 {
+				return -1
+			}
+			let ks = p + 1
+			let kl = q - ks
+			var i: I64 = 0
+			for i < cnt {
+				let pv = packed[i]
+				if (pv & 0xFFFFFFFF) == kl && SpansEqual(bytes, pv >> 32, ks, kl) {
+					return -1
+				}
+				i += 1
+			}
+			if cnt >= 8 {
+				return -1
+			}
+			packed[cnt] = (ks << 32) | (kl & 0xFFFFFFFF)
+			cnt += 1
+			p = SkipJsonWs(bytes, q + 1, end)
+			if p >= end || bytes[p] != b':' {
+				return -1
+			}
+			p = SkipJsonValueFast(bytes, p + 1, end, nextDepth)
+			if p < 0 {
+				return -1
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return -1
+			}
+			if bytes[p] == b'}' {
+				return p + 1
+			}
+			if bytes[p] != b',' {
+				return -1
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+		return -1
+	}
+	if b == b'[' {
+		let nextDepth = depth + 1
+		if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+			return -1
+		}
+		var p = SkipJsonWs(bytes, p0 + 1, end)
+		if p < end && bytes[p] == b']' {
+			return p + 1
+		}
+		for true {
+			p = SkipJsonValueFast(bytes, p, end, nextDepth)
+			if p < 0 {
+				return -1
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return -1
+			}
+			if bytes[p] == b']' {
+				return p + 1
+			}
+			if bytes[p] != b',' {
+				return -1
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+		return -1
+	}
+	-1
+}
+
+struct StrSpan {
+	start: I64
+	end: I64
+	nextPos: I64
+	hasEscape: Bool
+}
+
+struct NumSpan {
+	start: I64
+	end: I64
+	isFloat: Bool
+}
+
+fun ScanJsonString(bytes: Slice[U8], pos: I64, end: I64) -> StrSpan ! SearchError {
+	let fastEnd = ScanPlainJsonStringEnd(bytes, pos, end)
+	if fastEnd >= 0 {
+		return .Ok(StrSpan{
+			start: pos + 1
+			end: fastEnd
+			nextPos: fastEnd + 1
+			hasEscape: false
+		})
+	}
+	if pos >= end || bytes[pos] != b'"' {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: expected string"))
+	}
+	let contentStart = pos + 1
+	var p = contentStart
+	var hasEscape = false
+	for p < end {
+		p = FindJsonEscapeOrQuote(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated string"))
+		}
+		let b = bytes[p]
+		if b == b'"' {
+			return .Ok(StrSpan{
+				start: contentStart
+				end: p
+				nextPos: p + 1
+				hasEscape: hasEscape
+			})
+		}
+		if b < 0x20u8 {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unescaped control character in string"))
+		}
+		hasEscape = true
+		p += 1
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated escape sequence"))
+		}
+		let esc = bytes[p]
+		if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' ||
+				esc == b'n' || esc == b'r' || esc == b't' {
+			p += 1
+		} else if esc == b'u' {
+			if p + 4 >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: truncated \\u escape"))
+			}
+			if HexVal(bytes[p + 1]) < 0 || HexVal(bytes[p + 2]) < 0 ||
+					HexVal(bytes[p + 3]) < 0 || HexVal(bytes[p + 4]) < 0 {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: invalid hex digit in \\u escape"))
+			}
+			p += 5
+		} else {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: invalid escape character"))
+		}
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated string"))
+}
+
+fun AppendUtf8CodePoint(var sb: StringBuilder, cp: I64) {
+	if cp <= 0x7F {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF {
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else if cp <= 0xFFFF {
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else {
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	}
+}
+
+fun DecodeJsonStrSpan(bytes: Slice[U8], sp: StrSpan) -> String ! SearchError {
+	if !sp.hasEscape {
+		return .Ok(String.FromBytes(bytes[sp.start..sp.end]))
+	}
+	var sb = StringBuilder.WithCapacity(sp.end - sp.start)
+	var i = sp.start
+	for i < sp.end {
+		let b = bytes[i]
+		if b != b'\\' {
+			sb.AppendByte(b)
+			i += 1
+			continue
+		}
+		i += 1
+		let esc = bytes[i]
+		if esc == b'"' {
+			sb.AppendByte(b'"')
+			i += 1
+		} else if esc == b'\\' {
+			sb.AppendByte(b'\\')
+			i += 1
+		} else if esc == b'/' {
+			sb.AppendByte(b'/')
+			i += 1
+		} else if esc == b'b' {
+			sb.AppendByte(0x08u8)
+			i += 1
+		} else if esc == b'f' {
+			sb.AppendByte(0x0Cu8)
+			i += 1
+		} else if esc == b'n' {
+			sb.AppendByte(b'\n')
+			i += 1
+		} else if esc == b'r' {
+			sb.AppendByte(b'\r')
+			i += 1
+		} else if esc == b't' {
+			sb.AppendByte(b'\t')
+			i += 1
+		} else if esc == b'u' {
+			let u1 = (HexVal(bytes[i + 1]) << 12) | (HexVal(bytes[i + 2]) << 8) |
+				(HexVal(bytes[i + 3]) << 4) | HexVal(bytes[i + 4])
+			i += 5
+			if u1 >= 0xD800 && u1 <= 0xDBFF {
+				if i + 5 < sp.end && bytes[i] == b'\\' && bytes[i + 1] == b'u' {
+					let u2 = (HexVal(bytes[i + 2]) << 12) | (HexVal(bytes[i + 3]) << 8) |
+						(HexVal(bytes[i + 4]) << 4) | HexVal(bytes[i + 5])
+					if u2 >= 0xDC00 && u2 <= 0xDFFF {
+						let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+						AppendUtf8CodePoint(var sb, cp)
+						i += 6
+						continue
+					}
+				}
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unpaired high surrogate"))
+			}
+			if u1 >= 0xDC00 && u1 <= 0xDFFF {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unpaired low surrogate"))
+			}
+			AppendUtf8CodePoint(var sb, u1)
+		} else {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: invalid escape"))
+		}
+	}
+	.Ok(sb.Build())
+}
+
+fun ScanJsonNumber(bytes: Slice[U8], pos: I64, end: I64) -> NumSpan ! SearchError {
+	let numEnd = ScanJsonNumberEnd(bytes, pos, end)
+	if numEnd < 0 {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed number"))
+	}
+	var isFloat = false
+	var i = pos
+	for i < numEnd {
+		let b = bytes[i]
+		if b == b'.' || b == b'e' || b == b'E' {
+			isFloat = true
+			break
+		}
+		i += 1
+	}
+	.Ok(NumSpan{ start: pos; end: numEnd; isFloat: isFloat })
+}
+
+/// Compact duplicate-key tracker packing up to 8 `(start << 32) | (len << 1) | esc` entries
+/// in a single 64-byte stack cache line, spilling to `Map[String, Bool]` for larger objects.
+struct ObjKeySet {
+	packed: Array[I64, 8]
+	count: I64
+	overflow: ?Map[String, Bool]
+}
+
+def ObjKeySet {
+	fun New() -> ObjKeySet {
+		ObjKeySet{ packed: [0, 0, 0, 0, 0, 0, 0, 0]; count: 0; overflow: .None }
+	}
+
+	fun Insert(var self, bytes: Slice[U8], sp: StrSpan) -> Unit ! SearchError {
+		if let .Some(m) = self.overflow {
+			let decoded = try DecodeJsonStrSpan(bytes, sp)
+			if m.Has(decoded) {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+			}
+			m.Set(decoded, true)
+			return .Ok(.())
+		}
+		let kl = sp.end - sp.start
+		let escBit: I64 = if sp.hasEscape { 1 } else { 0 }
+		let lenEsc = (kl << 1) | escBit
+		var i: I64 = 0
+		for i < self.count {
+			let pv = self.packed[i]
+			let prevLenEsc = pv & 0xFFFFFFFF
+			let prevStart = pv >> 32
+			if escBit == 0 && (prevLenEsc & 1) == 0 {
+				if prevLenEsc == lenEsc && SpansEqual(bytes, prevStart, sp.start, kl) {
+					return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+				}
+			} else {
+				let prevLen = prevLenEsc >> 1
+				let a = try DecodeJsonStrSpan(bytes, StrSpan{
+					start: prevStart
+					end: prevStart + prevLen
+					nextPos: prevStart + prevLen + 1
+					hasEscape: (prevLenEsc & 1) != 0
+				})
+				let b = try DecodeJsonStrSpan(bytes, sp)
+				if a == b {
+					return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+				}
+			}
+			i += 1
+		}
+		if self.count < 8 {
+			self.packed[self.count] = (sp.start << 32) | (lenEsc & 0xFFFFFFFF)
+			self.count += 1
+			return .Ok(.())
+		}
+		let m = Map[String, Bool].New()
+		i = 0
+		for i < self.count {
+			let pv = self.packed[i]
+			let prevStart = pv >> 32
+			let prevLenEsc = pv & 0xFFFFFFFF
+			let prevLen = prevLenEsc >> 1
+			let k = try DecodeJsonStrSpan(bytes, StrSpan{
+				start: prevStart
+				end: prevStart + prevLen
+				nextPos: prevStart + prevLen + 1
+				hasEscape: (prevLenEsc & 1) != 0
+			})
+			m.Set(k, true)
+			i += 1
+		}
+		let cur = try DecodeJsonStrSpan(bytes, sp)
+		if m.Has(cur) {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+		}
+		m.Set(cur, true)
+		self.overflow = .Some(m)
+		.Ok(.())
+	}
+}
+
+/// Validates and skips one complete RFC 8259 JSON value starting at `pos`,
+/// enforcing `DEFAULT_JSON_MAX_DEPTH` and duplicate-key rejection. Returns the end index.
+fun SkipJsonValue(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 ! SearchError {
+	let fast = SkipJsonValueFast(bytes, pos, end, depth)
+	if fast >= 0 {
+		return .Ok(fast)
+	}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p0]
+	if b == b'"' {
+		let sp = try ScanJsonString(bytes, p0, end)
+		return .Ok(sp.nextPos)
+	}
+	if b == b'{' {
+		let nextDepth = depth + 1
+		if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+		}
+		var p = SkipJsonWs(bytes, p0 + 1, end)
+		if p < end && bytes[p] == b'}' {
+			return .Ok(p + 1)
+		}
+		var seen = ObjKeySet.New()
+		for true {
+			let ksp = try ScanJsonString(bytes, p, end)
+			try seen.Insert(bytes, ksp)
+			p = SkipJsonWs(bytes, ksp.nextPos, end)
+			if p >= end || bytes[p] != b':' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' after object key"))
+			}
+			p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated object"))
+			}
+			if bytes[p] == b'}' {
+				return .Ok(p + 1)
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in object"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated object"))
+	}
+	if b == b'[' {
+		let nextDepth = depth + 1
+		if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+		}
+		var p = SkipJsonWs(bytes, p0 + 1, end)
+		if p < end && bytes[p] == b']' {
+			return .Ok(p + 1)
+		}
+		for true {
+			p = try SkipJsonValue(bytes, p, end, nextDepth)
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated array"))
+			}
+			if bytes[p] == b']' {
+				return .Ok(p + 1)
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or ']' in array"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated array"))
+	}
+	if b == b't' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'r' && bytes[p0 + 2] == b'u' && bytes[p0 + 3] == b'e' {
+			return .Ok(p0 + 4)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed literal"))
+	}
+	if b == b'f' {
+		if p0 + 5 <= end && bytes[p0 + 1] == b'a' && bytes[p0 + 2] == b'l' &&
+				bytes[p0 + 3] == b's' && bytes[p0 + 4] == b'e' {
+			return .Ok(p0 + 5)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed literal"))
+	}
+	if b == b'n' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'u' && bytes[p0 + 2] == b'l' && bytes[p0 + 3] == b'l' {
+			return .Ok(p0 + 4)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed literal"))
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p0, end)
+		return .Ok(ns.end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unexpected token"))
+}
+
+fun KeyEquals(bytes: Slice[U8], sp: StrSpan, lit: Slice[U8]) -> Bool ! SearchError {
+	if !sp.hasEscape {
+		return .Ok(SpanEqualsBytes(bytes, sp.start, sp.end, lit))
+	}
+	let decoded = try DecodeJsonStrSpan(bytes, sp)
+	.Ok(decoded.Bytes() == lit)
+}
+
+struct IdScanResult {
+	id: String
+	nextPos: I64
+}
+
+struct ScoreScanResult {
+	score: F64
+	nextPos: I64
+}
+
+struct OptI64ScanResult {
+	val: ?I64
+	nextPos: I64
+}
+
+struct HitScanResult {
+	hit: SearchHit
+	nextPos: I64
+}
+
+fun ScanIdValue(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> IdScanResult ! SearchError {
+	let p = SkipJsonWs(bytes, pos, end)
+	if p >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p]
+	if b == b'"' {
+		let fastEnd = ScanPlainJsonStringEnd(bytes, p, end)
+		if fastEnd >= 0 {
+			return .Ok(IdScanResult{ id: String.FromBytes(bytes[p + 1..fastEnd]); nextPos: fastEnd + 1 })
+		}
+		let sp = try ScanJsonString(bytes, p, end)
+		let s = try DecodeJsonStrSpan(bytes, sp)
+		return .Ok(IdScanResult{ id: s; nextPos: sp.nextPos })
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p, end)
+		if !ns.isFloat {
+			if let .Some(n) = ParseI64Span(bytes, ns.start, ns.end) {
+				return .Ok(IdScanResult{ id: n.ToString(); nextPos: ns.end })
+			}
+		}
+		return .Ok(IdScanResult{ id: ""; nextPos: ns.end })
+	}
+	let nextP = try SkipJsonValue(bytes, p, end, depth)
+	.Ok(IdScanResult{ id: ""; nextPos: nextP })
+}
+
+fun ScanScoreValue(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> ScoreScanResult ! SearchError {
+	let p = SkipJsonWs(bytes, pos, end)
+	if p >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p]
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p, end)
+		if !ns.isFloat {
+			if let .Some(n) = ParseI64Span(bytes, ns.start, ns.end) {
+				return .Ok(ScoreScanResult{ score: n as F64; nextPos: ns.end })
+			}
+		}
+		let score = math.ParseF64(bytes[ns.start..ns.end]) ?? 0.0
+		return .Ok(ScoreScanResult{ score: score; nextPos: ns.end })
+	}
+	let nextP = try SkipJsonValue(bytes, p, end, depth)
+	.Ok(ScoreScanResult{ score: 0.0; nextPos: nextP })
+}
+
+fun ScanOptI64Value(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> OptI64ScanResult ! SearchError {
+	let p = SkipJsonWs(bytes, pos, end)
+	if p >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p]
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p, end)
+		if !ns.isFloat {
+			return .Ok(OptI64ScanResult{ val: ParseI64Span(bytes, ns.start, ns.end); nextPos: ns.end })
+		}
+		return .Ok(OptI64ScanResult{ val: .None; nextPos: ns.end })
+	}
+	let nextP = try SkipJsonValue(bytes, p, end, depth)
+	.Ok(OptI64ScanResult{ val: .None; nextPos: nextP })
+}
+
+/// `@NoGC` fast path scanning a common Meilisearch hit object (`<= 8` unescaped keys, string/int id,
+/// float/int `_rankingScore`). Outputs byte spans in `out`; returns `-1` to fall back to general scanner.
+struct FastMeiliHitSpans {
+	hitStart: I64
+	hitEnd: I64
+	idStart: I64
+	idEnd: I64
+	scoreStart: I64
+	scoreEnd: I64
+	ok: Bool
+}
+
+@NoGC
+fun ScanMeiliHitFast(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> FastMeiliHitSpans {
+	let fail = FastMeiliHitSpans{
+		hitStart: 0
+		hitEnd: 0
+		idStart: -1
+		idEnd: -1
+		scoreStart: -1
+		scoreEnd: -1
+		ok: false
+	}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end || bytes[p0] != b'{' {
+		return fail
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return fail
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return FastMeiliHitSpans{
+			hitStart: p0
+			hitEnd: p + 1
+			idStart: -1
+			idEnd: -1
+			scoreStart: -1
+			scoreEnd: -1
+			ok: true
+		}
+	}
+	var packed: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var cnt: I64 = 0
+	var idStart: I64 = -1
+	var idEnd: I64 = -1
+	var scoreStart: I64 = -1
+	var scoreEnd: I64 = -1
+	for true {
+		let q = ScanPlainJsonStringEnd(bytes, p, end)
+		if q < 0 {
+			return fail
+		}
+		let ks = p + 1
+		let kl = q - ks
+		var i: I64 = 0
+		for i < cnt {
+			let pv = packed[i]
+			if (pv & 0xFFFFFFFF) == kl && SpansEqual(bytes, pv >> 32, ks, kl) {
+				return fail
+			}
+			i += 1
+		}
+		if cnt >= 8 {
+			return fail
+		}
+		packed[cnt] = (ks << 32) | (kl & 0xFFFFFFFF)
+		cnt += 1
+		p = SkipJsonWs(bytes, q + 1, end)
+		if p >= end || bytes[p] != b':' {
+			return fail
+		}
+		let vp = SkipJsonWs(bytes, p + 1, end)
+		if vp >= end {
+			return fail
+		}
+		if kl == 2 && bytes[ks] == b'i' && bytes[ks + 1] == b'd' {
+			if bytes[vp] == b'"' {
+				let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+				if vq < 0 {
+					return fail
+				}
+				idStart = vp + 1
+				idEnd = vq
+				p = vq + 1
+			} else if bytes[vp] == b'-' || (bytes[vp] >= b'0' && bytes[vp] <= b'9') {
+				let ne = ScanJsonNumberEnd(bytes, vp, end)
+				if ne < 0 {
+					return fail
+				}
+				// Let general scanner handle float/int edge formatting if needed; ints are exact raw digits.
+				var j = vp
+				for j < ne {
+					let c = bytes[j]
+					if c == b'.' || c == b'e' || c == b'E' {
+						return fail
+					}
+					j += 1
+				}
+				idStart = vp
+				idEnd = ne
+				p = ne
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if kl == 13 && SpanEqualsBytes(bytes, ks, q, b"_rankingScore") {
+			let vb = bytes[vp]
+			if vb == b'-' || (vb >= b'0' && vb <= b'9') {
+				let ne = ScanJsonNumberEnd(bytes, vp, end)
+				if ne < 0 {
+					return fail
+				}
+				scoreStart = vp
+				scoreEnd = ne
+				p = ne
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else {
+			p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+			if p < 0 {
+				return fail
+			}
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return fail
+		}
+		if bytes[p] == b'}' {
+			return FastMeiliHitSpans{
+				hitStart: p0
+				hitEnd: p + 1
+				idStart: idStart
+				idEnd: idEnd
+				scoreStart: scoreStart
+				scoreEnd: scoreEnd
+				ok: true
+			}
+		}
+		if bytes[p] != b',' {
+			return fail
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	fail
+}
+
+/// `@NoGC` fast path scanning a common Elasticsearch hit object (`<= 8` unescaped keys).
+struct FastEsHitSpans {
+	hitEnd: I64
+	idStart: I64
+	idEnd: I64
+	scoreStart: I64
+	scoreEnd: I64
+	srcStart: I64
+	srcEnd: I64
+	ok: Bool
+}
+
+@NoGC
+fun ScanEsHitFast(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> FastEsHitSpans {
+	let fail = FastEsHitSpans{
+		hitEnd: 0
+		idStart: -1
+		idEnd: -1
+		scoreStart: -1
+		scoreEnd: -1
+		srcStart: -1
+		srcEnd: -1
+		ok: false
+	}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end || bytes[p0] != b'{' {
+		return fail
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return fail
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return FastEsHitSpans{
+			hitEnd: p + 1
+			idStart: -1
+			idEnd: -1
+			scoreStart: -1
+			scoreEnd: -1
+			srcStart: -1
+			srcEnd: -1
+			ok: true
+		}
+	}
+	var packed: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var cnt: I64 = 0
+	var idStart: I64 = -1
+	var idEnd: I64 = -1
+	var scoreStart: I64 = -1
+	var scoreEnd: I64 = -1
+	var srcStart: I64 = -1
+	var srcEnd: I64 = -1
+	for true {
+		let q = ScanPlainJsonStringEnd(bytes, p, end)
+		if q < 0 {
+			return fail
+		}
+		let ks = p + 1
+		let kl = q - ks
+		var i: I64 = 0
+		for i < cnt {
+			let pv = packed[i]
+			if (pv & 0xFFFFFFFF) == kl && SpansEqual(bytes, pv >> 32, ks, kl) {
+				return fail
+			}
+			i += 1
+		}
+		if cnt >= 8 {
+			return fail
+		}
+		packed[cnt] = (ks << 32) | (kl & 0xFFFFFFFF)
+		cnt += 1
+		p = SkipJsonWs(bytes, q + 1, end)
+		if p >= end || bytes[p] != b':' {
+			return fail
+		}
+		let vp = SkipJsonWs(bytes, p + 1, end)
+		if vp >= end {
+			return fail
+		}
+		if kl == 3 && bytes[ks] == b'_' && bytes[ks + 1] == b'i' && bytes[ks + 2] == b'd' {
+			if bytes[vp] == b'"' {
+				let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+				if vq < 0 {
+					return fail
+				}
+				idStart = vp + 1
+				idEnd = vq
+				p = vq + 1
+			} else if bytes[vp] == b'-' || (bytes[vp] >= b'0' && bytes[vp] <= b'9') {
+				let ne = ScanJsonNumberEnd(bytes, vp, end)
+				if ne < 0 {
+					return fail
+				}
+				var j = vp
+				for j < ne {
+					let c = bytes[j]
+					if c == b'.' || c == b'e' || c == b'E' {
+						return fail
+					}
+					j += 1
+				}
+				idStart = vp
+				idEnd = ne
+				p = ne
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if kl == 6 && SpanEqualsBytes(bytes, ks, q, b"_score") {
+			let vb = bytes[vp]
+			if vb == b'-' || (vb >= b'0' && vb <= b'9') {
+				let ne = ScanJsonNumberEnd(bytes, vp, end)
+				if ne < 0 {
+					return fail
+				}
+				scoreStart = vp
+				scoreEnd = ne
+				p = ne
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if kl == 7 && SpanEqualsBytes(bytes, ks, q, b"_source") {
+			let ve = SkipJsonValueFast(bytes, vp, end, nextDepth)
+			if ve < 0 {
+				return fail
+			}
+			srcStart = vp
+			srcEnd = ve
+			p = ve
+		} else {
+			p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+			if p < 0 {
+				return fail
+			}
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return fail
+		}
+		if bytes[p] == b'}' {
+			return FastEsHitSpans{
+				hitEnd: p + 1
+				idStart: idStart
+				idEnd: idEnd
+				scoreStart: scoreStart
+				scoreEnd: scoreEnd
+				srcStart: srcStart
+				srcEnd: srcEnd
+				ok: true
+			}
+		}
+		if bytes[p] != b',' {
+			return fail
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	fail
+}
+
+/// Scans one Meilisearch hit JSON value at `pos` directly into a `SearchHit` without DOM allocation.
+fun ScanMeiliHit(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> HitScanResult ! SearchError {
+	let fast = ScanMeiliHitFast(bytes, pos, end, depth)
+	if fast.ok {
+		let id = if fast.idStart >= 0 {
+			String.FromBytes(bytes[fast.idStart..fast.idEnd])
+		} else {
+			""
+		}
+		let score = if fast.scoreStart >= 0 {
+			math.ParseF64(bytes[fast.scoreStart..fast.scoreEnd]) ?? 0.0
+		} else {
+			0.0
+		}
+		return .Ok(HitScanResult{
+			hit: SearchHit{
+				id: id
+				score: score
+				sourceJson: String.FromBytes(bytes[fast.hitStart..fast.hitEnd])
+			}
+			nextPos: fast.hitEnd
+		})
+	}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF in hits"))
+	}
+	if bytes[p0] != b'{' {
+		let vEnd = try SkipJsonValue(bytes, p0, end, depth)
+		return .Ok(HitScanResult{
+			hit: SearchHit{ id: ""; score: 0.0; sourceJson: String.FromBytes(bytes[p0..vEnd]) }
+			nextPos: vEnd
+		})
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		let vEnd = p + 1
+		return .Ok(HitScanResult{
+			hit: SearchHit{ id: ""; score: 0.0; sourceJson: String.FromBytes(bytes[p0..vEnd]) }
+			nextPos: vEnd
+		})
+	}
+	var seen = ObjKeySet.New()
+	var id = ""
+	var score = 0.0
+	for true {
+		let ksp = try ScanJsonString(bytes, p, end)
+		try seen.Insert(bytes, ksp)
+		p = SkipJsonWs(bytes, ksp.nextPos, end)
+		if p >= end || bytes[p] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in hit object"))
+		}
+		if try KeyEquals(bytes, ksp, b"id") {
+			let r = try ScanIdValue(bytes, p + 1, end, nextDepth)
+			id = r.id
+			p = r.nextPos
+		} else if try KeyEquals(bytes, ksp, b"_rankingScore") {
+			let r = try ScanScoreValue(bytes, p + 1, end, nextDepth)
+			score = r.score
+			p = r.nextPos
+		} else {
+			p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hit object"))
+		}
+		if bytes[p] == b'}' {
+			let vEnd = p + 1
+			return .Ok(HitScanResult{
+				hit: SearchHit{ id: id; score: score; sourceJson: String.FromBytes(bytes[p0..vEnd]) }
+				nextPos: vEnd
+			})
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in hit object"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated hit object"))
+}
+
+/// Zero-DOM single-pass streaming parser for Meilisearch `POST /indexes/<index>/search` responses.
+/// Clears and populates caller-provided `dstHits` so hit storage can be reused across queries.
+pub fun ParseMeiliSearchResponseInto(raw: String, dstHits: List[SearchHit]) -> SearchResult ! SearchError {
+	dstHits.Clear()
+	let bytes = raw.Bytes()
+	let end = bytes.Len()
+	var p = SkipJsonWs(bytes, 0, end)
+	if p >= end || bytes[p] != b'{' {
+		_ = try SkipJsonValue(bytes, 0, end, 0)
+		return .Err(SearchError.New(.Parse, "Meilisearch search response must be a JSON object"))
+	}
+	p = SkipJsonWs(bytes, p + 1, end)
+	var seen = ObjKeySet.New()
+	var hasHits = false
+	var hasTotalHits = false
+	var totalHits: I64 = 0
+	var hasEstTotal = false
+	var estTotal: I64 = 0
+	var tookMs: I64 = 0
+	if p < end && bytes[p] == b'}' {
+		p += 1
+	} else {
+		for true {
+			let ksp = try ScanJsonString(bytes, p, end)
+			try seen.Insert(bytes, ksp)
+			p = SkipJsonWs(bytes, ksp.nextPos, end)
+			if p >= end || bytes[p] != b':' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':'"))
+			}
+			if try KeyEquals(bytes, ksp, b"hits") {
+				let ap = SkipJsonWs(bytes, p + 1, end)
+				if ap >= end || bytes[ap] != b'[' {
+					_ = try SkipJsonValue(bytes, ap, end, 1)
+					return .Err(SearchError.New(.Parse, "Meilisearch search response missing 'hits' array"))
+				}
+				hasHits = true
+				var ep = SkipJsonWs(bytes, ap + 1, end)
+				if ep < end && bytes[ep] == b']' {
+					p = ep + 1
+				} else {
+					for true {
+						let hr = try ScanMeiliHit(bytes, ep, end, 2)
+						dstHits.Push(hr.hit)
+						ep = SkipJsonWs(bytes, hr.nextPos, end)
+						if ep >= end {
+							return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits array"))
+						}
+						if bytes[ep] == b']' {
+							p = ep + 1
+							break
+						}
+						if bytes[ep] != b',' {
+							return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or ']' in hits"))
+						}
+						ep = SkipJsonWs(bytes, ep + 1, end)
+					}
+				}
+			} else if try KeyEquals(bytes, ksp, b"totalHits") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					hasTotalHits = true
+					totalHits = v
+				}
+				p = r.nextPos
+			} else if try KeyEquals(bytes, ksp, b"estimatedTotalHits") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					hasEstTotal = true
+					estTotal = v
+				}
+				p = r.nextPos
+			} else if try KeyEquals(bytes, ksp, b"processingTimeMs") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					tookMs = v
+				}
+				p = r.nextPos
+			} else {
+				p = try SkipJsonValue(bytes, p + 1, end, 1)
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated root object"))
+			}
+			if bytes[p] == b'}' {
+				p += 1
+				break
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}'"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+	}
+	p = SkipJsonWs(bytes, p, end)
+	if p != end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: trailing characters"))
+	}
+	if !hasHits {
+		return .Err(SearchError.New(.Parse, "Meilisearch search response missing 'hits' array"))
+	}
+	let total = if hasTotalHits {
+		totalHits
+	} else if hasEstTotal {
+		estTotal
+	} else {
+		dstHits.Len()
+	}
+	.Ok(SearchResult{ hits: dstHits; total: total; tookMs: tookMs })
+}
+
+/// Scans one Elasticsearch hit JSON object directly into a `SearchHit` without DOM allocation.
+fun ScanEsHit(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> HitScanResult ! SearchError {
+	let fast = ScanEsHitFast(bytes, pos, end, depth)
+	if fast.ok {
+		let id = if fast.idStart >= 0 {
+			String.FromBytes(bytes[fast.idStart..fast.idEnd])
+		} else {
+			""
+		}
+		let score = if fast.scoreStart >= 0 {
+			math.ParseF64(bytes[fast.scoreStart..fast.scoreEnd]) ?? 0.0
+		} else {
+			0.0
+		}
+		let sourceJson = if fast.srcStart >= 0 {
+			String.FromBytes(bytes[fast.srcStart..fast.srcEnd])
+		} else {
+			"{}"
+		}
+		return .Ok(HitScanResult{
+			hit: SearchHit{ id: id; score: score; sourceJson: sourceJson }
+			nextPos: fast.hitEnd
+		})
+	}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF in ES hits"))
+	}
+	if bytes[p0] != b'{' {
+		let vEnd = try SkipJsonValue(bytes, p0, end, depth)
+		return .Ok(HitScanResult{
+			hit: SearchHit{ id: ""; score: 0.0; sourceJson: "{}" }
+			nextPos: vEnd
+		})
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return .Ok(HitScanResult{
+			hit: SearchHit{ id: ""; score: 0.0; sourceJson: "{}" }
+			nextPos: p + 1
+		})
+	}
+	var seen = ObjKeySet.New()
+	var id = ""
+	var score = 0.0
+	var srcStart: I64 = -1
+	var srcEnd: I64 = -1
+	for true {
+		let ksp = try ScanJsonString(bytes, p, end)
+		try seen.Insert(bytes, ksp)
+		p = SkipJsonWs(bytes, ksp.nextPos, end)
+		if p >= end || bytes[p] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in ES hit"))
+		}
+		if try KeyEquals(bytes, ksp, b"_id") {
+			let r = try ScanIdValue(bytes, p + 1, end, nextDepth)
+			id = r.id
+			p = r.nextPos
+		} else if try KeyEquals(bytes, ksp, b"_score") {
+			let r = try ScanScoreValue(bytes, p + 1, end, nextDepth)
+			score = r.score
+			p = r.nextPos
+		} else if try KeyEquals(bytes, ksp, b"_source") {
+			let vs = SkipJsonWs(bytes, p + 1, end)
+			let ve = try SkipJsonValue(bytes, vs, end, nextDepth)
+			srcStart = vs
+			srcEnd = ve
+			p = ve
+		} else {
+			p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated ES hit"))
+		}
+		if bytes[p] == b'}' {
+			let sourceJson = if srcStart >= 0 {
+				String.FromBytes(bytes[srcStart..srcEnd])
+			} else {
+				"{}"
+			}
+			return .Ok(HitScanResult{
+				hit: SearchHit{ id: id; score: score; sourceJson: sourceJson }
+				nextPos: p + 1
+			})
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in ES hit"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated ES hit"))
+}
+
+/// Scans Elasticsearch `hits.total` (either `{"value": N, ...}` or legacy integer `N`).
+fun ScanEsTotal(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> OptI64ScanResult ! SearchError {
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF in hits.total"))
+	}
+	if bytes[p0] == b'{' {
+		let nextDepth = depth + 1
+		if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+		}
+		var p = SkipJsonWs(bytes, p0 + 1, end)
+		if p < end && bytes[p] == b'}' {
+			return .Ok(OptI64ScanResult{ val: .None; nextPos: p + 1 })
+		}
+		var seen = ObjKeySet.New()
+		var val: ?I64 = .None
+		for true {
+			let ksp = try ScanJsonString(bytes, p, end)
+			try seen.Insert(bytes, ksp)
+			p = SkipJsonWs(bytes, ksp.nextPos, end)
+			if p >= end || bytes[p] != b':' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in hits.total"))
+			}
+			if try KeyEquals(bytes, ksp, b"value") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, nextDepth)
+				val = r.val
+				p = r.nextPos
+			} else {
+				p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.total"))
+			}
+			if bytes[p] == b'}' {
+				return .Ok(OptI64ScanResult{ val: val; nextPos: p + 1 })
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in hits.total"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.total"))
+	}
+	ScanOptI64Value(bytes, p0, end, depth)
+}
+
+/// Zero-DOM single-pass streaming parser for Elasticsearch / OpenSearch `POST /<index>/_search` responses.
+/// Clears and populates caller-provided `dstHits` so hit storage can be reused across queries.
+pub fun ParseEsSearchResponseInto(raw: String, dstHits: List[SearchHit]) -> SearchResult ! SearchError {
+	dstHits.Clear()
+	let bytes = raw.Bytes()
+	let end = bytes.Len()
+	var p = SkipJsonWs(bytes, 0, end)
+	if p >= end || bytes[p] != b'{' {
+		_ = try SkipJsonValue(bytes, 0, end, 0)
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response must be a JSON object"))
+	}
+	p = SkipJsonWs(bytes, p + 1, end)
+	var seen = ObjKeySet.New()
+	var hasHitsObj = false
+	var hasHitsArr = false
+	var totalOpt: ?I64 = .None
+	var tookMs: I64 = 0
+	if p < end && bytes[p] == b'}' {
+		p += 1
+	} else {
+		for true {
+			let ksp = try ScanJsonString(bytes, p, end)
+			try seen.Insert(bytes, ksp)
+			p = SkipJsonWs(bytes, ksp.nextPos, end)
+			if p >= end || bytes[p] != b':' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':'"))
+			}
+			if try KeyEquals(bytes, ksp, b"took") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					tookMs = v
+				}
+				p = r.nextPos
+			} else if try KeyEquals(bytes, ksp, b"hits") {
+				let hp = SkipJsonWs(bytes, p + 1, end)
+				if hp >= end || bytes[hp] != b'{' {
+					_ = try SkipJsonValue(bytes, hp, end, 1)
+					return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits' object"))
+				}
+				hasHitsObj = true
+				var ip = SkipJsonWs(bytes, hp + 1, end)
+				if ip < end && bytes[ip] == b'}' {
+					p = ip + 1
+				} else {
+					var innerSeen = ObjKeySet.New()
+					for true {
+						let iksp = try ScanJsonString(bytes, ip, end)
+						try innerSeen.Insert(bytes, iksp)
+						ip = SkipJsonWs(bytes, iksp.nextPos, end)
+						if ip >= end || bytes[ip] != b':' {
+							return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in hits"))
+						}
+						if try KeyEquals(bytes, iksp, b"total") {
+							let tr = try ScanEsTotal(bytes, ip + 1, end, 2)
+							totalOpt = tr.val
+							ip = tr.nextPos
+						} else if try KeyEquals(bytes, iksp, b"hits") {
+							let ap = SkipJsonWs(bytes, ip + 1, end)
+							if ap >= end || bytes[ap] != b'[' {
+								_ = try SkipJsonValue(bytes, ap, end, 2)
+								return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits.hits' array"))
+							}
+							hasHitsArr = true
+							var ep = SkipJsonWs(bytes, ap + 1, end)
+							if ep < end && bytes[ep] == b']' {
+								ip = ep + 1
+							} else {
+								for true {
+									let hr = try ScanEsHit(bytes, ep, end, 3)
+									dstHits.Push(hr.hit)
+									ep = SkipJsonWs(bytes, hr.nextPos, end)
+									if ep >= end {
+										return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.hits"))
+									}
+									if bytes[ep] == b']' {
+										ip = ep + 1
+										break
+									}
+									if bytes[ep] != b',' {
+										return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or ']'"))
+									}
+									ep = SkipJsonWs(bytes, ep + 1, end)
+								}
+							}
+						} else {
+							ip = try SkipJsonValue(bytes, ip + 1, end, 2)
+						}
+						ip = SkipJsonWs(bytes, ip, end)
+						if ip >= end {
+							return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits object"))
+						}
+						if bytes[ip] == b'}' {
+							p = ip + 1
+							break
+						}
+						if bytes[ip] != b',' {
+							return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in hits"))
+						}
+						ip = SkipJsonWs(bytes, ip + 1, end)
+					}
+				}
+			} else {
+				p = try SkipJsonValue(bytes, p + 1, end, 1)
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated root object"))
+			}
+			if bytes[p] == b'}' {
+				p += 1
+				break
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}'"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+	}
+	p = SkipJsonWs(bytes, p, end)
+	if p != end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: trailing characters"))
+	}
+	if !hasHitsObj {
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits' object"))
+	}
+	if !hasHitsArr {
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits.hits' array"))
+	}
+	let total = totalOpt ?? dstHits.Len()
+	.Ok(SearchResult{ hits: dstHits; total: total; tookMs: tookMs })
+}

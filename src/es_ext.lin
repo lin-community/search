@@ -345,34 +345,27 @@ fun ParseAggObject(obj: json.Value, skipMeta: Bool) -> Map[String, EsAggResult] 
 		.Some(o) => o
 		.None => return .Ok(out)
 	}
-	let keys = m.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
+	for k, entry in m {
 		if skipMeta && (k == "key" || k == "key_as_string" || k == "doc_count") {
-			i += 1
 			continue
 		}
-		if let .Some(entry) = m.Get(k) {
-			if let .Some(bArr) = entry.GetArr("buckets") {
-				let buckets = List[EsAggBucket].WithCapacity(bArr.Len())
-				var bi: I64 = 0
-				for bi < bArr.Len() {
-					let b = bArr[bi]
-					let bKey = ReadBucketKey(b)
-					let docCount = b.GetInt("doc_count") ?? 0
-					let subs = try ParseAggObject(b, true)
-					buckets.Push(EsAggBucket{ key: bKey; docCount: docCount; subAggs: subs })
-					bi += 1
-				}
-				out.Set(k, .Buckets(buckets))
-			} else if let .Some(f) = entry.GetFloat("value") {
-				out.Set(k, .Metric(f))
-			} else if let .Some(n) = entry.GetInt("value") {
-				out.Set(k, .Metric(n as F64))
+		if let .Some(bArr) = entry.GetArr("buckets") {
+			let buckets = List[EsAggBucket].WithCapacity(bArr.Len())
+			var bi: I64 = 0
+			for bi < bArr.Len() {
+				let b = bArr[bi]
+				let bKey = ReadBucketKey(b)
+				let docCount = b.GetInt("doc_count") ?? 0
+				let subs = try ParseAggObject(b, true)
+				buckets.Push(EsAggBucket{ key: bKey; docCount: docCount; subAggs: subs })
+				bi += 1
 			}
+			out.Set(k, .Buckets(buckets))
+		} else if let .Some(f) = entry.GetFloat("value") {
+			out.Set(k, .Metric(f))
+		} else if let .Some(n) = entry.GetInt("value") {
+			out.Set(k, .Metric(n as F64))
 		}
-		i += 1
 	}
 	.Ok(out)
 }
@@ -389,10 +382,11 @@ pub fun ParseEsAggregations(raw: String) -> Map[String, EsAggResult] ! SearchErr
 	}
 }
 
-/// Parses an Elasticsearch / OpenSearch `_search` response including hits, aggregations, and highlights.
+/// Parses an Elasticsearch / OpenSearch `_search` response including hits, aggregations, and highlights
+/// in a single JSON parse pass.
 pub fun ParseEsSearchResponseWithExt(raw: String) -> EsSearchExtResult ! SearchError {
-	let result = try ParseEsSearchResponse(raw)
 	let root = try ParseJsonBounded(raw)
+	let result = try ParseEsSearchResponseFromRoot(root)
 	let emptyAggs: Map[String, EsAggResult] = [:]
 	let aggs = match root.Get("aggregations") {
 		.Some(a) => try ParseAggObject(a, false)
@@ -409,11 +403,8 @@ pub fun ParseEsSearchResponseWithExt(raw: String) -> EsSearchExtResult ! SearchE
 					if let .Some(hlVal) = item.Get("highlight") {
 						if let .Some(hlObj) = hlVal.AsObj() {
 							let fieldMap: Map[String, List[String]] = [:]
-							let fKeys = hlObj.Keys()
-							var fi: I64 = 0
-							for fi < fKeys.Len() {
-								let fk = fKeys[fi]
-								if let .Some(frags) = hlVal.GetArr(fk) {
+							for fk, fv in hlObj {
+								if let .Some(frags) = fv.AsArr() {
 									let list = List[String].WithCapacity(frags.Len())
 									for fr in frags {
 										if let .Some(s) = fr.AsStr() {
@@ -422,7 +413,6 @@ pub fun ParseEsSearchResponseWithExt(raw: String) -> EsSearchExtResult ! SearchE
 									}
 									fieldMap.Set(fk, list)
 								}
-								fi += 1
 							}
 							highlights.Set(id, fieldMap)
 						}

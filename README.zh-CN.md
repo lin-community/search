@@ -12,7 +12,9 @@
   - `Search` / `GetDoc` / `DeleteDoc` / `Close`
 - **Elasticsearch 扩展（`src/es_ext.lin`）**：指标与分桶聚合（`Terms`、`Avg`、`Sum`、`Min`、`Max`、`Cardinality`、`DateHistogram` 及嵌套 `WithSubAgg`）、`EsHighlightSpec`、索引映射（`EsIndexMapping` / `EsFieldMapping` / `BuildEsMappingBody`）以及混合 `Index`/`Create`/`Update`/`Delete` NDJSON 批量编解码（`BuildEsMixedBulkBody`、`ParseEsBulkResponse`）。
 - **Meilisearch 扩展（`src/meili_ext.lin`）**：分面检索与高亮查询/响应解析辅助（`MeiliFacetQuery`、`MeiliFacetResult`、`BuildMeiliFacetQueryBody`、`ParseMeiliFacetResponse`）。
-- **Sans-IO 分层**：`errors.lin`、`types.lin`、`meilisearch.lin`、`elasticsearch.lin`、`es_ext.lin`、`meili_ext.lin` 为零网络依赖的纯核心，HTTP 传输层隔离在 `@file:When(BuildTarget.HAS_NET)` 的 `client.lin` 中。
+- **零 DOM 流式 JSON 扫描器（`src/json_scan.lin`）**：`@NoGC` 64 位 SWAR 单趟 RFC 8259 解析核，支撑 `ParseMeiliSearchResponse`、`ParseEsSearchResponse` 及可复用缓冲的 `ParseMeiliSearchResponseInto` / `ParseEsSearchResponseInto`——无需构造 `json.Value` DOM 树或二次 `Stringify()`，同时在每一层严格执行 `maxDepth = 64` 与重复键拒绝。
+- **单趟扩展解析与缓冲复用**：`ParseEsSearchResponseWithExt` 与 `ParseMeiliFacetResponse` 消除重复 JSON 解析；新增 `BuildMeiliQueryBodyInto`、`BuildEsQueryBodyInto` 与 `BuildEsBulkBodyInto` 支持复用 `StringBuilder`。
+- **Sans-IO 分层**：`errors.lin`、`types.lin`、`json_scan.lin`、`meilisearch.lin`、`elasticsearch.lin`、`es_ext.lin`、`meili_ext.lin` 为零网络依赖的纯核心，HTTP 传输层隔离在 `@file:When(BuildTarget.HAS_NET)` 的 `client.lin` 中。
 - **默认安全约束**：
   - `baseUrl` 仅允许 `http://` 与 `https://` 且必须包含主机名，拒绝 `file://`、`javascript:`、`data:`、内嵌 `user:pass@`、`?`/`#`/`\` 及控制字节。
   - `apiKey`、`basicUser`、`basicPass` 严拒 `\r`、`\n`、`\0`（`basicUser` 同时拒绝 `:`）。
@@ -29,7 +31,7 @@
 
 ```toml
 [dependencies]
-"lin-community/search" = "0.1.2"
+"lin-community/search" = "0.1.4"
 ```
 
 ## 快速开始
@@ -75,16 +77,18 @@ for hit in res.hits {
 - Elasticsearch 扩展：`EsAggKind`、`EsAggSpec`（`EsAggTerms`、`EsAggAvg`、`EsAggSum`、`EsAggMin`、`EsAggMax`、`EsAggCardinality`、`EsAggDateHistogram`、`WithSubAgg`）、`EsAggBucket`、`EsAggResult`、`EsHighlightSpec`、`EsSearchExtResult`、`EsFieldMapping`、`EsIndexMapping`、`EsBulkOpKind`、`EsBulkOp`、`EsBulkItemResult`、`EsBulkResponse`、`BuildEsSearchRequestWithExt`、`ParseEsAggregations`、`ParseEsSearchResponseWithExt`、`BuildEsMappingBody`、`BuildEsMixedBulkBody`、`ParseEsBulkResponse`
 - Meilisearch 扩展：`MeiliFacetQuery`、`MeiliFacetResult`、`BuildMeiliFacetQueryBody`、`ParseMeiliFacetResponse`
 
-## Performance Baselines
+## 性能基准
 
-使用 `lin bench . --samples 5 --time 200ms` 在 `lin 0.20.2 (aarch64-macos)` 实测：
+测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`（对比 `0.1.3` DOM+`Stringify` 基线与 `0.1.4` 零 DOM `@NoGC` SWAR 流式解析）：
 
-| 基准用例 | 中位数 | 均值 | 吞吐 | B/op | allocs/op |
-| --- | --- | --- | --- | --- | --- |
-| `BenchBuildMeiliQuery` | 7.6 us | 8.9 us | - | 153 B | 2 |
-| `BenchParseMeiliHits100` | 4.6 ms | 4.8 ms | 1.7 MB/s | 108.3 KB | 709 |
-| `BenchBuildEsBulk100` | 237.3 us | 276.8 us | 38.9 MB/s | 10.1 KB | 4 |
-| `BenchParseEsHits100` | 6.2 ms | 9.1 ms | 1.6 MB/s | 172.7 KB | 1021 |
+| 基准用例 | `0.1.3` 基线 | `0.1.4` 优化后 | 提速 | 吞吐 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchBuildMeiliQuery` | 513.8 ns | 572.2 ns | 0.90× | - | 153 B | 2 |
+| `BenchBuildEsBulk100` | 19.2 us | **15.4 us** | **1.25×** | **598.7 MB/s** | 10.1 KB | 4 |
+| `BenchParseMeiliHits100` | 332.4 us | **67.7 us** | **4.91×** | **115.9 MB/s** | 20.5 KB（原 108.7 KB） | 206（原 713） |
+| `BenchParseMeiliHits100Into` | 332.4 us | **65.6 us** | **5.07×** | **119.6 MB/s** | **10.9 KB** | **201** |
+| `BenchParseEsHits100` | 418.6 us | **82.2 us** | **5.09×** | **124.6 MB/s** | 17.5 KB（原 173.2 KB） | 207（原 1024） |
+| `BenchParseEsHits100Into` | 418.6 us | **79.3 us** | **5.28×** | **129.3 MB/s** | **7.9 KB** | **201** |
 
 ## Known Limitations
 

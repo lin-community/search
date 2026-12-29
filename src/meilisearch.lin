@@ -50,14 +50,10 @@ pub fun BuildMeiliCreateIndexBody(index: String, primaryKey: String) -> String !
 	.Ok(sb.Build())
 }
 
-/// Encodes a Meilisearch `POST /indexes/<index>/search` JSON query body.
-pub fun BuildMeiliQueryBody(q: SearchQuery) -> String ! SearchError {
+/// Encodes a Meilisearch `POST /indexes/<index>/search` JSON query body directly into `sb`.
+@Inline
+pub fun BuildMeiliQueryBodyInto(var sb: StringBuilder, q: SearchQuery) -> Unit ! SearchError {
 	try ValidateQuery(q)
-	var cap = q.query.Len() + q.filter.Len() + 64
-	if q.sort.Len() > 0 {
-		cap += q.sort.Len() * 24
-	}
-	var sb = StringBuilder.WithCapacity(cap)
 	sb.Append(#"{"q":"#)
 	AppendJsonString(var sb, q.query)
 	sb.Append(#","limit":"#)
@@ -81,6 +77,17 @@ pub fun BuildMeiliQueryBody(q: SearchQuery) -> String ! SearchError {
 		sb.AppendByte(b']')
 	}
 	sb.AppendByte(b'}')
+	.Ok(.())
+}
+
+/// Encodes a Meilisearch `POST /indexes/<index>/search` JSON query body.
+pub fun BuildMeiliQueryBody(q: SearchQuery) -> String ! SearchError {
+	var cap = q.query.Len() + q.filter.Len() + 64
+	if q.sort.Len() > 0 {
+		cap += q.sort.Len() * 24
+	}
+	var sb = StringBuilder.WithCapacity(cap)
+	try BuildMeiliQueryBodyInto(var sb, q)
 	.Ok(sb.Build())
 }
 
@@ -110,9 +117,13 @@ pub fun BuildMeiliDocsBody(docsJson: List[String]) -> String ! SearchError {
 	.Ok(sb.Build())
 }
 
-/// Parses a Meilisearch `POST /indexes/<index>/search` JSON response.
+/// Parses a Meilisearch `POST /indexes/<index>/search` JSON response using the zero-DOM SIMD scanner.
 pub fun ParseMeiliSearchResponse(raw: String) -> SearchResult ! SearchError {
-	let root = try ParseJsonBounded(raw)
+	let hits = List[SearchHit].WithCapacity(16)
+	ParseMeiliSearchResponseInto(raw, hits)
+}
+
+fun ParseMeiliSearchResponseFromRoot(root: json.Value) -> SearchResult ! SearchError {
 	if root.AsObj() == .None {
 		return .Err(SearchError.New(.Parse, "Meilisearch search response must be a JSON object"))
 	}

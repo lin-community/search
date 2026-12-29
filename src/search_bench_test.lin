@@ -139,3 +139,29 @@ fun BenchParseEsHits100(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Bench
+fun BenchParseMeiliHits100Into(b: ^testing.Bench) {
+	let payload = BenchMakeMeiliPayload100()
+	let hitsBuf = List[SearchHit].WithCapacity(128)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		match ParseMeiliSearchResponseInto(payload, hitsBuf) {
+			.Ok(r) => b.Keep(r.hits.Len() + r.total)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchParseEsHits100Into(b: ^testing.Bench) {
+	let payload = BenchMakeEsPayload100()
+	let hitsBuf = List[SearchHit].WithCapacity(128)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		match ParseEsSearchResponseInto(payload, hitsBuf) {
+			.Ok(r) => b.Keep(r.hits.Len() + r.total)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
