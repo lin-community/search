@@ -1,0 +1,88 @@
+//! Meilisearch v1 extended Sans-IO codecs: facets and facet distribution parsing.
+
+import std.json
+
+/// Extended Meilisearch query supporting facet counts and highlight fields.
+pub struct MeiliFacetQuery {
+	pub query: SearchQuery
+	pub facets: List[String] = []
+	pub attributesToHighlight: List[String] = []
+}
+
+/// Parsed Meilisearch search response including `facetDistribution`.
+pub struct MeiliFacetResult {
+	pub result: SearchResult
+	pub facetDistribution: Map[String, Map[String, I64]]
+}
+
+/// Encodes a Meilisearch `POST /indexes/<index>/search` body with `facets` and optional highlighting.
+pub fun BuildMeiliFacetQueryBody(q: MeiliFacetQuery) -> String ! SearchError {
+	let base = try BuildMeiliQueryBody(q.query)
+	if q.facets.Len() == 0 && q.attributesToHighlight.Len() == 0 {
+		return .Ok(base)
+	}
+	if base.Len() == 0 || base.ByteAt(base.Len() - 1) != b'}' {
+		return .Err(SearchError.New(.Parse, "internal error: malformed base Meilisearch query JSON"))
+	}
+	var sb = StringBuilder.WithCapacity(base.Len() + 64)
+	sb.AppendSlice(base.Bytes()[0..base.Len() - 1])
+	if q.facets.Len() > 0 {
+		sb.Append(#","facets":["#)
+		var i: I64 = 0
+		for i < q.facets.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonString(var sb, q.facets[i])
+			i += 1
+		}
+		sb.AppendByte(b']')
+	}
+	if q.attributesToHighlight.Len() > 0 {
+		sb.Append(#","attributesToHighlight":["#)
+		var i: I64 = 0
+		for i < q.attributesToHighlight.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonString(var sb, q.attributesToHighlight[i])
+			i += 1
+		}
+		sb.AppendByte(b']')
+	}
+	sb.AppendByte(b'}')
+	.Ok(sb.Build())
+}
+
+/// Parses a Meilisearch search response including `facetDistribution`.
+pub fun ParseMeiliFacetResponse(raw: String) -> MeiliFacetResult ! SearchError {
+	let result = try ParseMeiliSearchResponse(raw)
+	let root = try ParseJsonBounded(raw)
+	let dist: Map[String, Map[String, I64]] = [:]
+	if let .Some(fdVal) = root.Get("facetDistribution") {
+		if let .Some(fdObj) = fdVal.AsObj() {
+			let facetKeys = fdObj.Keys()
+			var i: I64 = 0
+			for i < facetKeys.Len() {
+				let fk = facetKeys[i]
+				if let .Some(bucketVal) = fdObj.Get(fk) {
+					if let .Some(bucketObj) = bucketVal.AsObj() {
+						let counts: Map[String, I64] = [:]
+						let valKeys = bucketObj.Keys()
+						var j: I64 = 0
+						for j < valKeys.Len() {
+							let vk = valKeys[j]
+							if let .Some(cnt) = bucketVal.GetInt(vk) {
+								counts.Set(vk, cnt)
+							}
+							j += 1
+						}
+						dist.Set(fk, counts)
+					}
+				}
+				i += 1
+			}
+		}
+	}
+	.Ok(MeiliFacetResult{ result: result; facetDistribution: dist })
+}

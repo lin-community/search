@@ -1,0 +1,257 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+@Test
+fun TestEsAggregationsHighlightAndMapping(t: ^testing.Test) {
+	let aggs: List[EsAggSpec] = [
+		EsAggTerms("by_category", "category.keyword", 5).WithSubAgg(EsAggAvg("avg_price", "price")),
+		EsAggSum("total_sales", "sales"),
+		EsAggMin("min_price", "price"),
+		EsAggMax("max_price", "price"),
+		EsAggCardinality("unique_users", "user_id"),
+		EsAggDateHistogram("by_day", "created_at", "day"),
+	]
+	let hl = EsHighlightSpec{
+		fields: ["title", "body"]
+		preTags: ["<mark>"]
+		postTags: ["</mark>"]
+		fragmentSize: 120
+		numberOfFragments: 2
+	}
+	let req = match BuildEsSearchRequestWithExt(SearchQuery{ query: "rust"; limit: 10 }, aggs, .Some(hl)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let parsed = match json.Parse(req) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("invalid ES ext request JSON: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(parsed.Get("aggs") != .None, "expected aggs block")
+	t.Assert(parsed.Get("highlight") != .None, "expected highlight block")
+
+	let resp = """
+		{
+			"took": 7,
+			"hits": {
+				"total": {"value": 2},
+				"hits": [
+					{
+						"_id": "d1",
+						"_score": 2.5,
+						"_source": {"title": "Lin Guide"},
+						"highlight": {"title": ["<mark>Lin</mark> Guide"]}
+					}
+				]
+			},
+			"aggregations": {
+				"by_category": {
+					"buckets": [
+						{"key": "books", "doc_count": 12, "avg_price": {"value": 39.5}}
+					]
+				},
+				"by_day": {
+					"buckets": [
+						{"key": 1700000000000, "key_as_string": "2026-12-29", "doc_count": 4}
+					]
+				},
+				"total_sales": {"value": 1000},
+				"unique_users": {"value": 42}
+			}
+		}
+		"""
+	let ext = match ParseEsSearchResponseWithExt(resp) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ext.result.total, 2)
+	t.Equal(ext.result.hits.Len(), 1)
+	match ext.aggs.Get("by_category") {
+		.Some(v) => match v {
+			.Buckets(bs) => {
+				t.Equal(bs.Len(), 1)
+				t.Equal(bs[0].key, "books")
+				t.Equal(bs[0].docCount, 12)
+				match bs[0].subAggs.Get("avg_price") {
+					.Some(sv) => match sv {
+						.Metric(f) => t.Assert(f > 39.4 && f < 39.6, "avg_price mismatch")
+						_ => t.Fail("expected Metric sub-agg")
+					}
+					.None => t.Fail("missing avg_price sub-agg")
+				}
+			}
+			_ => t.Fail("expected Buckets for by_category")
+		}
+		.None => t.Fail("missing by_category agg")
+	}
+	match ext.aggs.Get("by_day") {
+		.Some(v) => match v {
+			.Buckets(bs) => t.Equal(bs[0].key, "2026-12-29")
+			_ => t.Fail("expected Buckets for by_day")
+		}
+		.None => t.Fail("missing by_day agg")
+	}
+	match ext.aggs.Get("unique_users") {
+		.Some(v) => match v {
+			.Metric(f) => t.Assert(f == 42.0, "unique_users mismatch")
+			_ => t.Fail("expected Metric for unique_users")
+		}
+		.None => t.Fail("missing unique_users")
+	}
+	match ext.highlights.Get("d1") {
+		.Some(hm) => match hm.Get("title") {
+			.Some(frags) => {
+				t.Equal(frags.Len(), 1)
+				t.Equal(frags[0], "<mark>Lin</mark> Guide")
+			}
+			.None => t.Fail("missing title highlight")
+		}
+		.None => t.Fail("missing d1 highlight")
+	}
+
+	let props: Map[String, EsFieldMapping] = [:]
+	props.Set("title", EsFieldMapping{ fieldType: "text"; analyzer: "standard" })
+	props.Set("status", EsFieldMapping{ fieldType: "keyword"; index: .Some(true) })
+	let mapJson = match BuildEsMappingBody(EsIndexMapping{
+		properties: props
+		numberOfShards: 3
+		numberOfReplicas: 1
+		dynamic: "strict"
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let mapDoc = match json.Parse(mapJson) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("invalid mapping JSON: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(mapDoc.Get("settings")?.GetInt("number_of_shards") ?? 0, 3)
+	t.Equal(mapDoc.Get("mappings")?.GetStr("dynamic") ?? "", "strict")
+}
+
+@Test
+fun TestEsMixedBulkAndErrorParsing(t: ^testing.Test) {
+	let ops: List[EsBulkOp] = [
+		EsBulkOp{ kind: .Index; id: "1"; docJson: #"{"title":"a"}"# },
+		EsBulkOp{ kind: .Create; id: "2"; docJson: #"{"title":"b"}"# },
+		EsBulkOp{ kind: .Update; id: "1"; docJson: #"{"title":"a2"}"# },
+		EsBulkOp{ kind: .Delete; id: "3" },
+	]
+	let ndjson = match BuildEsMixedBulkBody("articles", ops) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ndjson.Contains(#""index""#), "expected index action")
+	t.Assert(ndjson.Contains(#""create""#), "expected create action")
+	t.Assert(ndjson.Contains(#""update""#), "expected update action")
+	t.Assert(ndjson.Contains(#""doc":{"title":"a2"}"#), "expected wrapped doc for update")
+	t.Assert(ndjson.Contains(#""delete""#), "expected delete action")
+
+	// Reject traversal index and empty delete ID
+	match BuildEsMixedBulkBody("../evil", ops) {
+		.Ok(_) => t.Fail("expected InvalidIndex for traversal")
+		.Err(e) => t.Assert(e.kind == .InvalidIndex)
+	}
+	match BuildEsMixedBulkBody("articles", [EsBulkOp{ kind: .Delete; id: "" }]) {
+		.Ok(_) => t.Fail("expected InvalidId for empty delete id")
+		.Err(e) => t.Assert(e.kind == .InvalidId)
+	}
+
+	let resp = """
+		{
+			"took": 15,
+			"errors": true,
+			"items": [
+				{"index": {"_index": "articles", "_id": "1", "status": 201}},
+				{"create": {"_index": "articles", "_id": "2", "status": 409, "error": {"type": "version_conflict_engine_exception", "reason": "document already exists"}}},
+				{"update": {"_index": "articles", "_id": "1", "status": 200}},
+				{"delete": {"_index": "articles", "_id": "3", "status": 404}}
+			]
+		}
+		"""
+	let parsed = match ParseEsBulkResponse(resp) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(parsed.tookMs, 15)
+	t.Assert(parsed.hasErrors)
+	t.Equal(parsed.items.Len(), 4)
+	t.Assert(parsed.items[0].ok)
+	t.Assert(!parsed.items[1].ok)
+	t.Equal(parsed.items[1].op, "create")
+	t.Equal(parsed.items[1].status, 409)
+	t.Equal(parsed.items[1].errorType, "version_conflict_engine_exception")
+	t.Equal(parsed.items[1].errorReason, "document already exists")
+	t.Assert(parsed.items[2].ok)
+	t.Assert(!parsed.items[3].ok)
+	t.Equal(parsed.items[3].op, "delete")
+}
+
+@Test
+fun TestMeiliFacets(t: ^testing.Test) {
+	let body = match BuildMeiliFacetQueryBody(MeiliFacetQuery{
+		query: SearchQuery{ query: "lin"; limit: 5 }
+		facets: ["category", "author"]
+		attributesToHighlight: ["title"]
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let parsedBody = match json.Parse(body) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("invalid Meili facet body: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(parsedBody.GetArr("facets") != .None, "expected facets array")
+	t.Assert(parsedBody.GetArr("attributesToHighlight") != .None, "expected highlight attrs")
+
+	let resp = """
+		{
+			"hits": [{"id": "m1", "_rankingScore": 0.9, "title": "Lin Book"}],
+			"estimatedTotalHits": 1,
+			"processingTimeMs": 2,
+			"facetDistribution": {
+				"category": {"books": 3, "guides": 7},
+				"author": {"alice": 10}
+			}
+		}
+		"""
+	let fr = match ParseMeiliFacetResponse(resp) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fr.result.hits.Len(), 1)
+	t.Equal(fr.facetDistribution.Get("category")?.Get("books") ?? 0, 3)
+	t.Equal(fr.facetDistribution.Get("category")?.Get("guides") ?? 0, 7)
+	t.Equal(fr.facetDistribution.Get("author")?.Get("alice") ?? 0, 10)
+}

@@ -1,0 +1,627 @@
+//! Elasticsearch / OpenSearch 8.x extended Sans-IO codecs:
+//! aggregations, highlighting, index mappings, and mixed `_bulk` NDJSON.
+
+import std.json
+import std.strings
+
+/// Aggregation specification kind supported by `EsAggSpec`.
+pub enum EsAggKind {
+	Terms
+	Avg
+	Sum
+	Min
+	Max
+	Cardinality
+	DateHistogram
+}
+
+/// Declarative Elasticsearch / OpenSearch aggregation builder node.
+pub struct EsAggSpec {
+	pub name: String
+	pub kind: EsAggKind
+	pub field: String
+	pub size: I64 = 10
+	pub calendarInterval: String = ""
+	pub subAggs: List[EsAggSpec] = []
+}
+
+/// Creates a `terms` bucket aggregation.
+pub fun EsAggTerms(name: String, field: String, size: I64) -> EsAggSpec {
+	EsAggSpec{
+		name: name
+		kind: .Terms
+		field: field
+		size: size
+	}
+}
+
+/// Creates an `avg` metric aggregation.
+pub fun EsAggAvg(name: String, field: String) -> EsAggSpec {
+	EsAggSpec{ name: name; kind: .Avg; field: field }
+}
+
+/// Creates a `sum` metric aggregation.
+pub fun EsAggSum(name: String, field: String) -> EsAggSpec {
+	EsAggSpec{ name: name; kind: .Sum; field: field }
+}
+
+/// Creates a `min` metric aggregation.
+pub fun EsAggMin(name: String, field: String) -> EsAggSpec {
+	EsAggSpec{ name: name; kind: .Min; field: field }
+}
+
+/// Creates a `max` metric aggregation.
+pub fun EsAggMax(name: String, field: String) -> EsAggSpec {
+	EsAggSpec{ name: name; kind: .Max; field: field }
+}
+
+/// Creates a `cardinality` (approximate distinct count) metric aggregation.
+pub fun EsAggCardinality(name: String, field: String) -> EsAggSpec {
+	EsAggSpec{ name: name; kind: .Cardinality; field: field }
+}
+
+/// Creates a `date_histogram` bucket aggregation (e.g. `calendarInterval = "day"`).
+pub fun EsAggDateHistogram(name: String, field: String, calendarInterval: String) -> EsAggSpec {
+	EsAggSpec{
+		name: name
+		kind: .DateHistogram
+		field: field
+		calendarInterval: calendarInterval
+	}
+}
+
+def EsAggSpec {
+	/// Returns a copy of this aggregation with a nested sub-aggregation appended.
+	pub fun WithSubAgg(self, child: EsAggSpec) -> EsAggSpec {
+		let subs = List[EsAggSpec].WithCapacity(self.subAggs.Len() + 1)
+		for s in self.subAggs {
+			subs.Push(s)
+		}
+		subs.Push(child)
+		EsAggSpec{
+			name: self.name
+			kind: self.kind
+			field: self.field
+			size: self.size
+			calendarInterval: self.calendarInterval
+			subAggs: subs
+		}
+	}
+}
+
+/// One bucket entry returned by a `terms` or `date_histogram` aggregation.
+pub struct EsAggBucket {
+	pub key: String
+	pub docCount: I64
+	pub subAggs: Map[String, EsAggResult]
+}
+
+/// Parsed Elasticsearch / OpenSearch aggregation value.
+pub enum EsAggResult {
+	Metric(F64)
+	Buckets(List[EsAggBucket])
+}
+
+/// Highlighting specification for Elasticsearch / OpenSearch `_search`.
+pub struct EsHighlightSpec {
+	pub fields: List[String]
+	pub preTags: List[String] = []
+	pub postTags: List[String] = []
+	pub fragmentSize: I64 = 0
+	pub numberOfFragments: I64 = 0
+}
+
+/// Extended Elasticsearch / OpenSearch search response containing hits, aggregations, and highlights.
+pub struct EsSearchExtResult {
+	pub result: SearchResult
+	pub aggs: Map[String, EsAggResult]
+	pub highlights: Map[String, Map[String, List[String]]]
+}
+
+/// Single field mapping entry for `BuildEsMappingBody`.
+pub struct EsFieldMapping {
+	pub fieldType: String
+	pub analyzer: String = ""
+	pub index: ?Bool = .None
+}
+
+/// Index creation / mapping specification for Elasticsearch / OpenSearch.
+pub struct EsIndexMapping {
+	pub properties: Map[String, EsFieldMapping]
+	pub numberOfShards: I64 = 0
+	pub numberOfReplicas: I64 = -1
+	pub dynamic: String = ""
+}
+
+/// Action kind for mixed `_bulk` NDJSON requests.
+pub enum EsBulkOpKind {
+	Index
+	Create
+	Update
+	Delete
+}
+
+/// Single operation inside a mixed Elasticsearch / OpenSearch `_bulk` NDJSON request.
+pub struct EsBulkOp {
+	pub kind: EsBulkOpKind
+	pub index: String = ""
+	pub id: String = ""
+	pub docJson: String = ""
+}
+
+/// Parsed per-item outcome from an Elasticsearch / OpenSearch `_bulk` response.
+pub struct EsBulkItemResult {
+	pub op: String
+	pub index: String
+	pub id: String
+	pub status: I64
+	pub ok: Bool
+	pub errorType: String
+	pub errorReason: String
+}
+
+/// Parsed Elasticsearch / OpenSearch `_bulk` response summary.
+pub struct EsBulkResponse {
+	pub tookMs: I64
+	pub hasErrors: Bool
+	pub items: List[EsBulkItemResult]
+}
+
+fun AppendAggMap(var sb: StringBuilder, aggs: List[EsAggSpec]) -> Unit ! SearchError {
+	sb.AppendByte(b'{')
+	var i: I64 = 0
+	for i < aggs.Len() {
+		let a = aggs[i]
+		if a.name.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "aggregation name must not be empty"))
+		}
+		if a.field.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "aggregation field must not be empty: " + a.name))
+		}
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonString(var sb, a.name)
+		sb.Append(":{")
+		match a.kind {
+			.Terms => {
+				if a.size <= 0 {
+					return .Err(SearchError.New(.Parse, "terms aggregation size must be > 0"))
+				}
+				sb.Append(#""terms":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.Append(#","size":"#)
+				sb.AppendI64(a.size)
+				sb.AppendByte(b'}')
+			}
+			.Avg => {
+				sb.Append(#""avg":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.AppendByte(b'}')
+			}
+			.Sum => {
+				sb.Append(#""sum":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.AppendByte(b'}')
+			}
+			.Min => {
+				sb.Append(#""min":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.AppendByte(b'}')
+			}
+			.Max => {
+				sb.Append(#""max":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.AppendByte(b'}')
+			}
+			.Cardinality => {
+				sb.Append(#""cardinality":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.AppendByte(b'}')
+			}
+			.DateHistogram => {
+				if a.calendarInterval.Len() == 0 {
+					return .Err(SearchError.New(.Parse, "date_histogram requires non-empty calendarInterval"))
+				}
+				sb.Append(#""date_histogram":{"field":"#)
+				AppendJsonString(var sb, a.field)
+				sb.Append(#","calendar_interval":"#)
+				AppendJsonString(var sb, a.calendarInterval)
+				sb.AppendByte(b'}')
+			}
+		}
+		if a.subAggs.Len() > 0 {
+			sb.Append(#","aggs":"#)
+			try AppendAggMap(var sb, a.subAggs)
+		}
+		sb.AppendByte(b'}')
+		i += 1
+	}
+	sb.AppendByte(b'}')
+	.Ok(.())
+}
+
+fun AppendHighlight(var sb: StringBuilder, hl: EsHighlightSpec) -> Unit ! SearchError {
+	if hl.fields.Len() == 0 {
+		return .Err(SearchError.New(.Parse, "highlight specification requires at least one field"))
+	}
+	sb.Append(#"{"fields":{"#)
+	var i: I64 = 0
+	for i < hl.fields.Len() {
+		let f = hl.fields[i]
+		if f.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "highlight field name must not be empty"))
+		}
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonString(var sb, f)
+		sb.Append(":{}")
+		i += 1
+	}
+	sb.AppendByte(b'}')
+	if hl.preTags.Len() > 0 {
+		sb.Append(#","pre_tags":["#)
+		i = 0
+		for i < hl.preTags.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonString(var sb, hl.preTags[i])
+			i += 1
+		}
+		sb.AppendByte(b']')
+	}
+	if hl.postTags.Len() > 0 {
+		sb.Append(#","post_tags":["#)
+		i = 0
+		for i < hl.postTags.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonString(var sb, hl.postTags[i])
+			i += 1
+		}
+		sb.AppendByte(b']')
+	}
+	if hl.fragmentSize > 0 {
+		sb.Append(#","fragment_size":"#)
+		sb.AppendI64(hl.fragmentSize)
+	}
+	if hl.numberOfFragments > 0 {
+		sb.Append(#","number_of_fragments":"#)
+		sb.AppendI64(hl.numberOfFragments)
+	}
+	sb.AppendByte(b'}')
+	.Ok(.())
+}
+
+/// Encodes an Elasticsearch / OpenSearch `_search` body with optional aggregations and highlighting.
+pub fun BuildEsSearchRequestWithExt(
+	q: SearchQuery,
+	aggs: List[EsAggSpec],
+	highlight: ?EsHighlightSpec,
+) -> String ! SearchError {
+	let base = try BuildEsQueryBody(q)
+	if aggs.Len() == 0 && highlight == .None {
+		return .Ok(base)
+	}
+	if base.Len() == 0 || base.ByteAt(base.Len() - 1) != b'}' {
+		return .Err(SearchError.New(.Parse, "internal error: malformed base ES query JSON"))
+	}
+	var sb = StringBuilder.WithCapacity(base.Len() + 128)
+	sb.AppendSlice(base.Bytes()[0..base.Len() - 1])
+	if aggs.Len() > 0 {
+		sb.Append(#","aggs":"#)
+		try AppendAggMap(var sb, aggs)
+	}
+	if let .Some(hl) = highlight {
+		sb.Append(#","highlight":"#)
+		try AppendHighlight(var sb, hl)
+	}
+	sb.AppendByte(b'}')
+	.Ok(sb.Build())
+}
+
+fun ReadBucketKey(obj: json.Value) -> String {
+	if let .Some(s) = obj.GetStr("key_as_string") {
+		return s
+	}
+	if let .Some(s) = obj.GetStr("key") {
+		return s
+	}
+	if let .Some(n) = obj.GetInt("key") {
+		return n.ToString()
+	}
+	if let .Some(f) = obj.GetFloat("key") {
+		return f.ToString()
+	}
+	""
+}
+
+fun ParseAggObject(obj: json.Value, skipMeta: Bool) -> Map[String, EsAggResult] ! SearchError {
+	let out: Map[String, EsAggResult] = [:]
+	let m = match obj.AsObj() {
+		.Some(o) => o
+		.None => return .Ok(out)
+	}
+	let keys = m.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if skipMeta && (k == "key" || k == "key_as_string" || k == "doc_count") {
+			i += 1
+			continue
+		}
+		if let .Some(entry) = m.Get(k) {
+			if let .Some(bArr) = entry.GetArr("buckets") {
+				let buckets = List[EsAggBucket].WithCapacity(bArr.Len())
+				var bi: I64 = 0
+				for bi < bArr.Len() {
+					let b = bArr[bi]
+					let bKey = ReadBucketKey(b)
+					let docCount = b.GetInt("doc_count") ?? 0
+					let subs = try ParseAggObject(b, true)
+					buckets.Push(EsAggBucket{ key: bKey; docCount: docCount; subAggs: subs })
+					bi += 1
+				}
+				out.Set(k, .Buckets(buckets))
+			} else if let .Some(f) = entry.GetFloat("value") {
+				out.Set(k, .Metric(f))
+			} else if let .Some(n) = entry.GetInt("value") {
+				out.Set(k, .Metric(n as F64))
+			}
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Parses the top-level `"aggregations"` object from an Elasticsearch / OpenSearch JSON response.
+pub fun ParseEsAggregations(raw: String) -> Map[String, EsAggResult] ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Elasticsearch response must be a JSON object"))
+	}
+	match root.Get("aggregations") {
+		.Some(aggsObj) => ParseAggObject(aggsObj, false)
+		.None => .Ok([:])
+	}
+}
+
+/// Parses an Elasticsearch / OpenSearch `_search` response including hits, aggregations, and highlights.
+pub fun ParseEsSearchResponseWithExt(raw: String) -> EsSearchExtResult ! SearchError {
+	let result = try ParseEsSearchResponse(raw)
+	let root = try ParseJsonBounded(raw)
+	let emptyAggs: Map[String, EsAggResult] = [:]
+	let aggs = match root.Get("aggregations") {
+		.Some(a) => try ParseAggObject(a, false)
+		.None => emptyAggs
+	}
+	let highlights: Map[String, Map[String, List[String]]] = [:]
+	if let .Some(hitsObj) = root.Get("hits") {
+		if let .Some(hitsArr) = hitsObj.GetArr("hits") {
+			var i: I64 = 0
+			for i < hitsArr.Len() {
+				let item = hitsArr[i]
+				let id = JsonReadId(item, "_id")
+				if id.Len() > 0 {
+					if let .Some(hlVal) = item.Get("highlight") {
+						if let .Some(hlObj) = hlVal.AsObj() {
+							let fieldMap: Map[String, List[String]] = [:]
+							let fKeys = hlObj.Keys()
+							var fi: I64 = 0
+							for fi < fKeys.Len() {
+								let fk = fKeys[fi]
+								if let .Some(frags) = hlVal.GetArr(fk) {
+									let list = List[String].WithCapacity(frags.Len())
+									for fr in frags {
+										if let .Some(s) = fr.AsStr() {
+											list.Push(s)
+										}
+									}
+									fieldMap.Set(fk, list)
+								}
+								fi += 1
+							}
+							highlights.Set(id, fieldMap)
+						}
+					}
+				}
+				i += 1
+			}
+		}
+	}
+	.Ok(EsSearchExtResult{ result: result; aggs: aggs; highlights: highlights })
+}
+
+/// Encodes an Elasticsearch / OpenSearch index creation body with settings and property mappings.
+pub fun BuildEsMappingBody(mapping: EsIndexMapping) -> String ! SearchError {
+	var sb = StringBuilder.WithCapacity(256)
+	sb.AppendByte(b'{')
+	var wroteTop = false
+	if mapping.numberOfShards > 0 || mapping.numberOfReplicas >= 0 {
+		sb.Append(#""settings":{"#)
+		var wroteSetting = false
+		if mapping.numberOfShards > 0 {
+			sb.Append(#""number_of_shards":"#)
+			sb.AppendI64(mapping.numberOfShards)
+			wroteSetting = true
+		}
+		if mapping.numberOfReplicas >= 0 {
+			if wroteSetting {
+				sb.AppendByte(b',')
+			}
+			sb.Append(#""number_of_replicas":"#)
+			sb.AppendI64(mapping.numberOfReplicas)
+		}
+		sb.AppendByte(b'}')
+		wroteTop = true
+	}
+	if wroteTop {
+		sb.AppendByte(b',')
+	}
+	sb.Append(#""mappings":{"#)
+	var wroteMapField = false
+	if mapping.dynamic.Len() > 0 {
+		sb.Append(#""dynamic":"#)
+		AppendJsonString(var sb, mapping.dynamic)
+		wroteMapField = true
+	}
+	if wroteMapField {
+		sb.AppendByte(b',')
+	}
+	sb.Append(#""properties":{"#)
+	let keys = mapping.properties.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if k.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "mapping field name must not be empty"))
+		}
+		let spec = match mapping.properties.Get(k) {
+			.Some(s) => s
+			.None => {
+				i += 1
+				continue
+			}
+		}
+		if spec.fieldType.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "mapping fieldType must not be empty for: " + k))
+		}
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendJsonString(var sb, k)
+		sb.Append(#":{"type":"#)
+		AppendJsonString(var sb, spec.fieldType)
+		if spec.analyzer.Len() > 0 {
+			sb.Append(#","analyzer":"#)
+			AppendJsonString(var sb, spec.analyzer)
+		}
+		if let .Some(idxFlag) = spec.index {
+			sb.Append(#","index":"#)
+			sb.Append(if idxFlag { "true" } else { "false" })
+		}
+		sb.AppendByte(b'}')
+		i += 1
+	}
+	sb.Append("}}}")
+	.Ok(sb.Build())
+}
+
+/// Encodes a mixed NDJSON `_bulk` body (`index`, `create`, `update`, `delete`) with strict validation.
+pub fun BuildEsMixedBulkBody(defaultIndex: String, ops: List[EsBulkOp]) -> String ! SearchError {
+	if defaultIndex.Len() > 0 {
+		try ValidateIndex(defaultIndex)
+	}
+	var sb = StringBuilder.WithCapacity(ops.Len() * 96)
+	var i: I64 = 0
+	for i < ops.Len() {
+		let op = ops[i]
+		let idx = if op.index.Len() > 0 {
+			op.index
+		} else {
+			defaultIndex
+		}
+		try ValidateIndex(idx)
+		if op.id.Len() > 0 {
+			try ValidateId(op.id)
+		}
+		let opName = match op.kind {
+			.Index => "index"
+			.Create => "create"
+			.Update => "update"
+			.Delete => {
+				if op.id.Len() == 0 {
+					return .Err(SearchError.New(.InvalidId, "bulk delete requires a non-empty document id"))
+				}
+				"delete"
+			}
+		}
+		sb.Append(#"{""#)
+		sb.Append(opName)
+		sb.Append(#"": {"_index":"#)
+		AppendJsonString(var sb, idx)
+		if op.id.Len() > 0 {
+			sb.Append(#","_id":"#)
+			AppendJsonString(var sb, op.id)
+		}
+		sb.Append("}}\n")
+		match op.kind {
+			.Delete => {}
+			.Update => {
+				if op.id.Len() == 0 {
+					return .Err(SearchError.New(.InvalidId, "bulk update requires a non-empty document id"))
+				}
+				sb.Append(#"{"doc":"#)
+				try AppendSingleLineJson(var sb, op.docJson)
+				sb.Append("}\n")
+			}
+			_ => {
+				try AppendSingleLineJson(var sb, op.docJson)
+				sb.AppendByte(b'\n')
+			}
+		}
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+/// Parses an Elasticsearch / OpenSearch `_bulk` JSON response including per-item errors.
+pub fun ParseEsBulkResponse(raw: String) -> EsBulkResponse ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Elasticsearch bulk response must be a JSON object"))
+	}
+	let tookMs = root.GetInt("took") ?? 0
+	let hasErrors = root.GetBool("errors") ?? false
+	let outItems: List[EsBulkItemResult] = []
+	if let .Some(items) = root.GetArr("items") {
+		var i: I64 = 0
+		for i < items.Len() {
+			let item = items[i]
+			let opNames = ["index", "create", "update", "delete"]
+			var found = false
+			for name in opNames {
+				if let .Some(act) = item.Get(name) {
+					let idx = act.GetStr("_index") ?? ""
+					let id = JsonReadId(act, "_id")
+					let status = act.GetInt("status") ?? 0
+					var errType = ""
+					var errReason = ""
+					var ok = status >= 200 && status < 300
+					if let .Some(errObj) = act.Get("error") {
+						ok = false
+						errType = errObj.GetStr("type") ?? ""
+						errReason = errObj.GetStr("reason") ?? ""
+					}
+					outItems.Push(EsBulkItemResult{
+						op: name
+						index: idx
+						id: id
+						status: status
+						ok: ok
+						errorType: errType
+						errorReason: errReason
+					})
+					found = true
+					break
+				}
+			}
+			if !found {
+				outItems.Push(EsBulkItemResult{
+					op: "unknown"
+					index: ""
+					id: ""
+					status: 0
+					ok: false
+					errorType: "parse_error"
+					errorReason: "unrecognized bulk item action"
+				})
+			}
+			i += 1
+		}
+	}
+	.Ok(EsBulkResponse{ tookMs: tookMs; hasErrors: hasErrors; items: outItems })
+}
