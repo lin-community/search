@@ -7,6 +7,7 @@ import grove.http as ghttp
 import std.strings
 
 const MAX_ERROR_SNIPPET_BYTES: I64 = 256
+const USER_AGENT: String = "lin-search/0.1.3"
 
 /// Unified search client backed by `grove.http.Client`.
 pub struct SearchClient {
@@ -73,7 +74,7 @@ def SearchClient {
 		let baseUrl = try ValidateConfig(cfg)
 		let opts = ghttp.ClientOptions{
 			baseUrl: baseUrl
-			userAgent: "lin-search/0.1.0"
+			userAgent: USER_AGENT
 			connectTimeoutMs: cfg.timeoutMs
 			ioTimeoutMs: cfg.timeoutMs
 			maxResponseBytes: cfg.maxResponseBytes
