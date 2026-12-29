@@ -1,6 +1,8 @@
 # search
 
-纯 Lin 统一搜索引擎客户端，同时支持 **Meilisearch v1** 与 **Elasticsearch / OpenSearch 8.x**。底层基于 `grove.http` 提供连接池与超时控制，核心编解码采用 Sans-IO 分层，并默认开启严格的索引/ID 防穿越校验与有界 JSON 解析。
+[English](README.md) | 简体中文
+
+纯 Lin 统一搜索引擎客户端，同时支持 **Meilisearch v1** 与 **Elasticsearch / OpenSearch 8.x**。底层基于 `grove.http` 提供连接池与超时控制，核心编解码采用 Sans-IO 分层，提供聚合、高亮、映射、混合批量操作与分面检索辅助，并默认开启严格的索引/ID 防穿越校验与有界 JSON 解析。要求 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`。
 
 ## 特性
 
@@ -8,7 +10,9 @@
   - `CreateIndex` / `CreateIndexWithPrimaryKey` / `DeleteIndex`
   - `IndexDocs` / `Bulk`（Meilisearch 发送 JSON 数组批量写入；Elasticsearch 发送 NDJSON `_bulk` 并检查部分失败项 `errors: true`）
   - `Search` / `GetDoc` / `DeleteDoc` / `Close`
-- **Sans-IO 分层**：`errors.lin`、`types.lin`、`meilisearch.lin`、`elasticsearch.lin` 为零网络依赖的纯核心，HTTP 传输层隔离在 `@file:When(BuildTarget.HAS_NET)` 的 `client.lin` 中。
+- **Elasticsearch 扩展（`src/es_ext.lin`）**：指标与分桶聚合（`Terms`、`Avg`、`Sum`、`Min`、`Max`、`Cardinality`、`DateHistogram` 及嵌套 `WithSubAgg`）、`EsHighlightSpec`、索引映射（`EsIndexMapping` / `EsFieldMapping` / `BuildEsMappingBody`）以及混合 `Index`/`Create`/`Update`/`Delete` NDJSON 批量编解码（`BuildEsMixedBulkBody`、`ParseEsBulkResponse`）。
+- **Meilisearch 扩展（`src/meili_ext.lin`）**：分面检索与高亮查询/响应解析辅助（`MeiliFacetQuery`、`MeiliFacetResult`、`BuildMeiliFacetQueryBody`、`ParseMeiliFacetResponse`）。
+- **Sans-IO 分层**：`errors.lin`、`types.lin`、`meilisearch.lin`、`elasticsearch.lin`、`es_ext.lin`、`meili_ext.lin` 为零网络依赖的纯核心，HTTP 传输层隔离在 `@file:When(BuildTarget.HAS_NET)` 的 `client.lin` 中。
 - **默认安全约束**：
   - `baseUrl` 仅允许 `http://` 与 `https://` 且必须包含主机名，拒绝 `file://`、`javascript:`、`data:`、内嵌 `user:pass@`、`?`/`#`/`\` 及控制字节。
   - `apiKey`、`basicUser`、`basicPass` 严拒 `\r`、`\n`、`\0`（`basicUser` 同时拒绝 `:`）。
@@ -18,6 +22,15 @@
   - 默认关闭 HTTP 自动重定向（`followRedirects: false`），避免认证头泄漏或重定向 SSRF。
   - 统一映射 HTTP `401`/`403` → `SearchErrorKind.Auth`，`404` → `SearchErrorKind.NotFound`，并严格执行 `maxResponseBytes` 上限。
   - JSON 响应解析关闭重复键并限制最大嵌套深度为 `64`。
+
+## 安装
+
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+"lin-community/search" = "0.1.2"
+```
 
 ## 快速开始
 
@@ -59,6 +72,8 @@ for hit in res.hits {
 - `SearchHit`：`{ id, score = 0.0, sourceJson }`
 - `SearchResult`：`{ hits, total = 0, tookMs = 0 }`
 - `SearchClient`：`New`、`CreateIndex`、`CreateIndexWithPrimaryKey`、`DeleteIndex`、`IndexDocs`、`Bulk`、`Search`、`GetDoc`、`DeleteDoc`、`Close`
+- Elasticsearch 扩展：`EsAggKind`、`EsAggSpec`（`EsAggTerms`、`EsAggAvg`、`EsAggSum`、`EsAggMin`、`EsAggMax`、`EsAggCardinality`、`EsAggDateHistogram`、`WithSubAgg`）、`EsAggBucket`、`EsAggResult`、`EsHighlightSpec`、`EsSearchExtResult`、`EsFieldMapping`、`EsIndexMapping`、`EsBulkOpKind`、`EsBulkOp`、`EsBulkItemResult`、`EsBulkResponse`、`BuildEsSearchRequestWithExt`、`ParseEsAggregations`、`ParseEsSearchResponseWithExt`、`BuildEsMappingBody`、`BuildEsMixedBulkBody`、`ParseEsBulkResponse`
+- Meilisearch 扩展：`MeiliFacetQuery`、`MeiliFacetResult`、`BuildMeiliFacetQueryBody`、`ParseMeiliFacetResponse`
 
 ## Performance Baselines
 
@@ -73,9 +88,8 @@ for hit in res.hits {
 
 ## Known Limitations
 
-- 仅覆盖高频 CRUD、检索与批量写入子集，不包含完整的 Elasticsearch 聚合 DSL 与 Index Template 管理。
-- `Bulk` 接收统一跨后端的 `List[String]` 文档 JSON 列表，`0.1.0` 暂不暴露混合 delete/update 动作的原生 NDJSON 编排接口。
-- 不内置倒排索引引擎。
+- `SearchClient.Bulk` 接收统一跨后端的 `List[String]` 文档 JSON 列表；如需混合 `index`/`create`/`update`/`delete` 的 Elasticsearch `_bulk` 批次，请使用 Sans-IO `BuildEsMixedBulkBody` 与 `ParseEsBulkResponse`。
+- 不内置倒排索引引擎，不包含完整的 Elasticsearch Index Template 管理。
 - `src/client.lin` 受 `@file:When(BuildTarget.HAS_NET)` 约束，无网络目标（`wasm32`/`js`）仅编译 Sans-IO 类型与编解码核。
 
 ## 许可证

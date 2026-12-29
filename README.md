@@ -1,6 +1,8 @@
 # search
 
-Pure-Lin unified search client for **Meilisearch v1** and **Elasticsearch / OpenSearch 8.x**, featuring Sans-IO request/response codecs, strict index/ID traversal guards, bounded JSON parsing, and connection pooling via `grove.http`.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin unified search client for **Meilisearch v1** and **Elasticsearch / OpenSearch 8.x**, featuring Sans-IO request/response codecs, aggregations, highlighting, mapping/mixed-bulk helpers, facets, strict index/ID traversal guards, bounded JSON parsing, and connection pooling via `grove.http`. Requires [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`.
 
 ## Features
 
@@ -8,7 +10,9 @@ Pure-Lin unified search client for **Meilisearch v1** and **Elasticsearch / Open
   - `CreateIndex` / `CreateIndexWithPrimaryKey` / `DeleteIndex`
   - `IndexDocs` / `Bulk` (JSON array batch for Meilisearch, NDJSON `_bulk` with partial-error inspection for Elasticsearch)
   - `Search` / `GetDoc` / `DeleteDoc` / `Close`
-- **Sans-IO core** (`errors.lin`, `types.lin`, `meilisearch.lin`, `elasticsearch.lin`) isolated from the `@file:When(BuildTarget.HAS_NET)` HTTP client (`client.lin`).
+- **Elasticsearch Extensions (`src/es_ext.lin`)**: metric/bucket aggregations (`Terms`, `Avg`, `Sum`, `Min`, `Max`, `Cardinality`, `DateHistogram`, nested `WithSubAgg`), `EsHighlightSpec`, `EsIndexMapping`/`EsFieldMapping` (`BuildEsMappingBody`), and mixed `Index`/`Create`/`Update`/`Delete` NDJSON bulk encoding/parsing (`BuildEsMixedBulkBody`, `ParseEsBulkResponse`).
+- **Meilisearch Extensions (`src/meili_ext.lin`)**: faceted search and highlight query/response helpers (`MeiliFacetQuery`, `MeiliFacetResult`, `BuildMeiliFacetQueryBody`, `ParseMeiliFacetResponse`).
+- **Sans-IO core** (`errors.lin`, `types.lin`, `meilisearch.lin`, `elasticsearch.lin`, `es_ext.lin`, `meili_ext.lin`) isolated from the `@file:When(BuildTarget.HAS_NET)` HTTP client (`client.lin`).
 - **Security by default**:
   - `baseUrl` accepts only `http://` or `https://` with a non-empty host (rejects `file://`, `javascript:`, `data:`, embedded userinfo, query/fragment, backslashes, and control bytes).
   - `apiKey`, `basicUser`, and `basicPass` reject `\r`, `\n`, and `\0` (`:` is also rejected in `basicUser`).
@@ -18,6 +22,15 @@ Pure-Lin unified search client for **Meilisearch v1** and **Elasticsearch / Open
   - Disables HTTP redirects to prevent auth header leaks and redirect-based SSRF.
   - Maps HTTP `401` / `403` to `SearchErrorKind.Auth`, `404` to `SearchErrorKind.NotFound`, and enforces `maxResponseBytes`.
   - Parses JSON with duplicate-key rejection and a bounded nesting depth (`64`).
+
+## Installation
+
+Add `lin-community/search` to your `lin.toml`:
+
+```toml
+[dependencies]
+"lin-community/search" = "0.1.2"
+```
 
 ## Quick Start
 
@@ -58,6 +71,8 @@ for hit in res.hits {
 - `SearchHit`: `{ id, score = 0.0, sourceJson }`
 - `SearchResult`: `{ hits, total = 0, tookMs = 0 }`
 - `SearchClient`: `New`, `CreateIndex`, `CreateIndexWithPrimaryKey`, `DeleteIndex`, `IndexDocs`, `Bulk`, `Search`, `GetDoc`, `DeleteDoc`, `Close`
+- Elasticsearch extensions: `EsAggKind`, `EsAggSpec` (`EsAggTerms`, `EsAggAvg`, `EsAggSum`, `EsAggMin`, `EsAggMax`, `EsAggCardinality`, `EsAggDateHistogram`, `WithSubAgg`), `EsAggBucket`, `EsAggResult`, `EsHighlightSpec`, `EsSearchExtResult`, `EsFieldMapping`, `EsIndexMapping`, `EsBulkOpKind`, `EsBulkOp`, `EsBulkItemResult`, `EsBulkResponse`, `BuildEsSearchRequestWithExt`, `ParseEsAggregations`, `ParseEsSearchResponseWithExt`, `BuildEsMappingBody`, `BuildEsMixedBulkBody`, `ParseEsBulkResponse`
+- Meilisearch extensions: `MeiliFacetQuery`, `MeiliFacetResult`, `BuildMeiliFacetQueryBody`, `ParseMeiliFacetResponse`
 
 ## Performance Baselines
 
@@ -72,9 +87,8 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2 (aarch64-mac
 
 ## Known Limitations
 
-- Covers the high-frequency CRUD, search, and bulk indexing subset only; does not include the full Elasticsearch aggregation DSL or index template management.
-- `Bulk` accepts a `List[String]` of JSON documents for uniform cross-backend usage; custom mixed delete/update NDJSON action batches are not exposed in `0.1.0`.
-- Does not include an embedded inverted-index engine.
+- `SearchClient.Bulk` accepts a uniform `List[String]` of JSON documents; for mixed `index`/`create`/`update`/`delete` Elasticsearch `_bulk` batches, use the Sans-IO `BuildEsMixedBulkBody` and `ParseEsBulkResponse` helpers.
+- Does not include an embedded inverted-index engine or full Elasticsearch index template management.
 - `src/client.lin` is gated behind `@file:When(BuildTarget.HAS_NET)`; non-network targets (`wasm32`/`js`) compile only the Sans-IO types and codecs.
 
 ## License
