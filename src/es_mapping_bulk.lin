@@ -1,0 +1,243 @@
+//! Elasticsearch / OpenSearch 8.x extended Sans-IO codecs:
+//! index mappings and mixed NDJSON `_bulk` encoding/parsing.
+
+import std.json
+import std.strings
+
+/// Single field mapping entry for `BuildEsMappingBody`.
+pub struct EsFieldMapping {
+	pub fieldType: String
+	pub analyzer: String = ""
+	pub index: ?Bool = .None
+}
+
+/// Index creation / mapping specification for Elasticsearch / OpenSearch.
+pub struct EsIndexMapping {
+	pub properties: Map[String, EsFieldMapping]
+	pub numberOfShards: I64 = 0
+	pub numberOfReplicas: I64 = -1
+	pub dynamic: String = ""
+}
+
+/// Action kind for mixed `_bulk` NDJSON requests.
+pub enum EsBulkOpKind {
+	Index
+	Create
+	Update
+	Delete
+}
+
+/// Single operation inside a mixed Elasticsearch / OpenSearch `_bulk` NDJSON request.
+pub struct EsBulkOp {
+	pub kind: EsBulkOpKind
+	pub index: String = ""
+	pub id: String = ""
+	pub docJson: String = ""
+}
+
+/// Parsed per-item outcome from an Elasticsearch / OpenSearch `_bulk` response.
+pub struct EsBulkItemResult {
+	pub op: String
+	pub index: String
+	pub id: String
+	pub status: I64
+	pub ok: Bool
+	pub errorType: String
+	pub errorReason: String
+}
+
+/// Parsed Elasticsearch / OpenSearch `_bulk` response summary.
+pub struct EsBulkResponse {
+	pub tookMs: I64
+	pub hasErrors: Bool
+	pub items: List[EsBulkItemResult]
+}
+
+/// Encodes an Elasticsearch / OpenSearch index creation body with settings and property mappings.
+pub fun BuildEsMappingBody(mapping: EsIndexMapping) -> String ! SearchError {
+	var sb = StringBuilder.WithCapacity(256)
+	sb.AppendByte(b'{')
+	var wroteTop = false
+	if mapping.numberOfShards > 0 || mapping.numberOfReplicas >= 0 {
+		sb.Append(#""settings":{"#)
+		var wroteSetting = false
+		if mapping.numberOfShards > 0 {
+			sb.Append(#""number_of_shards":"#)
+			sb.AppendI64(mapping.numberOfShards)
+			wroteSetting = true
+		}
+		if mapping.numberOfReplicas >= 0 {
+			if wroteSetting {
+				sb.AppendByte(b',')
+			}
+			sb.Append(#""number_of_replicas":"#)
+			sb.AppendI64(mapping.numberOfReplicas)
+		}
+		sb.AppendByte(b'}')
+		wroteTop = true
+	}
+	if wroteTop {
+		sb.AppendByte(b',')
+	}
+	sb.Append(#""mappings":{"#)
+	if mapping.dynamic.Len() > 0 {
+		sb.Append(#""dynamic":"#)
+		AppendJsonString(var sb, mapping.dynamic)
+		sb.AppendByte(b',')
+	}
+	sb.Append(#""properties":{"#)
+	let keys = mapping.properties.Keys()
+	var i: I64 = 0
+	var wroteProp = false
+	for i < keys.Len() {
+		let k = keys[i]
+		if k.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "mapping field name must not be empty"))
+		}
+		let spec = match mapping.properties.Get(k) {
+			.Some(s) => s
+			.None => {
+				i += 1
+				continue
+			}
+		}
+		if spec.fieldType.Len() == 0 {
+			return .Err(SearchError.New(.Parse, "mapping fieldType must not be empty for: " + k))
+		}
+		if wroteProp {
+			sb.AppendByte(b',')
+		}
+		AppendJsonString(var sb, k)
+		sb.Append(#":{"type":"#)
+		AppendJsonString(var sb, spec.fieldType)
+		if spec.analyzer.Len() > 0 {
+			sb.Append(#","analyzer":"#)
+			AppendJsonString(var sb, spec.analyzer)
+		}
+		if let .Some(idxFlag) = spec.index {
+			sb.Append(#","index":"#)
+			sb.Append(if idxFlag { "true" } else { "false" })
+		}
+		sb.AppendByte(b'}')
+		wroteProp = true
+		i += 1
+	}
+	sb.Append("}}}")
+	.Ok(sb.Build())
+}
+
+/// Encodes a mixed NDJSON `_bulk` body (`index`, `create`, `update`, `delete`) with strict validation.
+pub fun BuildEsMixedBulkBody(defaultIndex: String, ops: List[EsBulkOp]) -> String ! SearchError {
+	if defaultIndex.Len() > 0 {
+		try ValidateIndex(defaultIndex)
+	}
+	var sb = StringBuilder.WithCapacity(ops.Len() * 96)
+	var i: I64 = 0
+	for i < ops.Len() {
+		let op = ops[i]
+		let idx = if op.index.Len() > 0 {
+			op.index
+		} else {
+			defaultIndex
+		}
+		try ValidateIndex(idx)
+		if op.id.Len() > 0 {
+			try ValidateId(op.id)
+		}
+		let opName = match op.kind {
+			.Index => "index"
+			.Create => "create"
+			.Update => "update"
+			.Delete => {
+				if op.id.Len() == 0 {
+					return .Err(SearchError.New(.InvalidId, "bulk delete requires a non-empty document id"))
+				}
+				"delete"
+			}
+		}
+		sb.Append(#"{""#)
+		sb.Append(opName)
+		sb.Append(#"": {"_index":"#)
+		AppendJsonString(var sb, idx)
+		if op.id.Len() > 0 {
+			sb.Append(#","_id":"#)
+			AppendJsonString(var sb, op.id)
+		}
+		sb.Append("}}\n")
+		match op.kind {
+			.Delete => {}
+			.Update => {
+				if op.id.Len() == 0 {
+					return .Err(SearchError.New(.InvalidId, "bulk update requires a non-empty document id"))
+				}
+				sb.Append(#"{"doc":"#)
+				try AppendSingleLineJson(var sb, op.docJson)
+				sb.Append("}\n")
+			}
+			_ => {
+				try AppendSingleLineJson(var sb, op.docJson)
+				sb.AppendByte(b'\n')
+			}
+		}
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+fun ParseEsBulkItem(item: json.Value) -> EsBulkItemResult {
+	let opNames = ["index", "create", "update", "delete"]
+	for name in opNames {
+		let act = match item.Get(name) {
+			.Some(a) => a
+			.None => continue
+		}
+		let idx = act.GetStr("_index") ?? ""
+		let id = JsonReadId(act, "_id")
+		let status = act.GetInt("status") ?? 0
+		var errType = ""
+		var errReason = ""
+		var ok = status >= 200 && status < 300
+		if let .Some(errObj) = act.Get("error") {
+			ok = false
+			errType = errObj.GetStr("type") ?? ""
+			errReason = errObj.GetStr("reason") ?? ""
+		}
+		return EsBulkItemResult{
+			op: name
+			index: idx
+			id: id
+			status: status
+			ok: ok
+			errorType: errType
+			errorReason: errReason
+		}
+	}
+	EsBulkItemResult{
+		op: "unknown"
+		index: ""
+		id: ""
+		status: 0
+		ok: false
+		errorType: "parse_error"
+		errorReason: "unrecognized bulk item action"
+	}
+}
+
+/// Parses an Elasticsearch / OpenSearch `_bulk` JSON response including per-item errors.
+pub fun ParseEsBulkResponse(raw: String) -> EsBulkResponse ! SearchError {
+	let root = try ParseJsonBounded(raw)
+	if root.AsObj() == .None {
+		return .Err(SearchError.New(.Parse, "Elasticsearch bulk response must be a JSON object"))
+	}
+	let tookMs = root.GetInt("took") ?? 0
+	let hasErrors = root.GetBool("errors") ?? false
+	let outItems: List[EsBulkItemResult] = []
+	if let .Some(items) = root.GetArr("items") {
+		var i: I64 = 0
+		for i < items.Len() {
+			outItems.Push(ParseEsBulkItem(items[i]))
+			i += 1
+		}
+	}
+	.Ok(EsBulkResponse{ tookMs: tookMs; hasErrors: hasErrors; items: outItems })
+}

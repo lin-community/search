@@ -1,0 +1,417 @@
+//! Bounded JSON duplicate-key tracking, fast/full RFC 8259 value skipping,
+//! and scalar field scanners built on `json_scan.lin` and `json_decode.lin`.
+
+import core.math
+
+/// Compact duplicate-key tracker packing up to 8 `(start << 32) | (len << 1) | esc` entries
+/// in a single 64-byte stack cache line, spilling to `Map[String, Bool]` for larger objects.
+struct ObjKeySet {
+	packed: Array[I64, 8]
+	count: I64
+	overflow: ?Map[String, Bool]
+}
+
+def ObjKeySet {
+	fun New() -> ObjKeySet {
+		ObjKeySet{ packed: [0, 0, 0, 0, 0, 0, 0, 0]; count: 0; overflow: .None }
+	}
+
+	fun spillToMap(var self, bytes: Slice[U8], sp: StrSpan) -> Unit ! SearchError {
+		let m = Map[String, Bool].New()
+		var i: I64 = 0
+		for i < self.count {
+			let pv = self.packed[i]
+			let prevStart = pv >> 32
+			let prevLenEsc = pv & 0xFFFFFFFF
+			let prevLen = prevLenEsc >> 1
+			let k = try DecodeJsonStrSpan(bytes, StrSpan{
+				start: prevStart
+				end: prevStart + prevLen
+				nextPos: prevStart + prevLen + 1
+				hasEscape: (prevLenEsc & 1) != 0
+			})
+			m.Set(k, true)
+			i += 1
+		}
+		let cur = try DecodeJsonStrSpan(bytes, sp)
+		if m.Has(cur) {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+		}
+		m.Set(cur, true)
+		self.overflow = .Some(m)
+		.Ok(.())
+	}
+
+	fun Insert(var self, bytes: Slice[U8], sp: StrSpan) -> Unit ! SearchError {
+		if let .Some(m) = self.overflow {
+			let decoded = try DecodeJsonStrSpan(bytes, sp)
+			if m.Has(decoded) {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+			}
+			m.Set(decoded, true)
+			return .Ok(.())
+		}
+		let kl = sp.end - sp.start
+		let escBit: I64 = if sp.hasEscape { 1 } else { 0 }
+		let lenEsc = (kl << 1) | escBit
+		var i: I64 = 0
+		for i < self.count {
+			let pv = self.packed[i]
+			let prevLenEsc = pv & 0xFFFFFFFF
+			let prevStart = pv >> 32
+			if escBit == 0 && (prevLenEsc & 1) == 0 {
+				if prevLenEsc == lenEsc && SpansEqual(bytes, prevStart, sp.start, kl) {
+					return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+				}
+			} else {
+				let prevLen = prevLenEsc >> 1
+				let a = try DecodeJsonStrSpan(bytes, StrSpan{
+					start: prevStart
+					end: prevStart + prevLen
+					nextPos: prevStart + prevLen + 1
+					hasEscape: (prevLenEsc & 1) != 0
+				})
+				let b = try DecodeJsonStrSpan(bytes, sp)
+				if a == b {
+					return .Err(SearchError.New(.Parse, "invalid JSON response: duplicate object key"))
+				}
+			}
+			i += 1
+		}
+		if self.count < 8 {
+			self.packed[self.count] = (sp.start << 32) | (lenEsc & 0xFFFFFFFF)
+			self.count += 1
+			return .Ok(.())
+		}
+		self.spillToMap(bytes, sp)
+	}
+}
+
+@NoGC
+fun SkipJsonObjectFast(bytes: Slice[U8], p0: I64, end: I64, nextDepth: I64) -> I64 {
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return -1
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return p + 1
+	}
+	var packed: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var cnt: I64 = 0
+	for true {
+		let q = ScanPlainJsonStringEnd(bytes, p, end)
+		if q < 0 {
+			return -1
+		}
+		let ks = p + 1
+		let kl = q - ks
+		var i: I64 = 0
+		for i < cnt {
+			let pv = packed[i]
+			if (pv & 0xFFFFFFFF) == kl && SpansEqual(bytes, pv >> 32, ks, kl) {
+				return -1
+			}
+			i += 1
+		}
+		if cnt >= 8 {
+			return -1
+		}
+		packed[cnt] = (ks << 32) | (kl & 0xFFFFFFFF)
+		cnt += 1
+		p = SkipJsonWs(bytes, q + 1, end)
+		if p >= end || bytes[p] != b':' {
+			return -1
+		}
+		let vp = SkipJsonWs(bytes, p + 1, end)
+		if vp >= end {
+			return -1
+		}
+		let vb = bytes[vp]
+		if vb == b'"' {
+			let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+			if vq < 0 {
+				return -1
+			}
+			p = vq + 1
+		} else if vb == b'-' || (vb >= b'0' && vb <= b'9') {
+			p = ScanJsonNumberEnd(bytes, vp, end)
+			if p < 0 {
+				return -1
+			}
+		} else {
+			p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+			if p < 0 {
+				return -1
+			}
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return -1
+		}
+		if bytes[p] == b'}' {
+			return p + 1
+		}
+		if bytes[p] != b',' {
+			return -1
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	-1
+}
+
+@NoGC
+fun SkipJsonArrayFast(bytes: Slice[U8], p0: I64, end: I64, nextDepth: I64) -> I64 {
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return -1
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b']' {
+		return p + 1
+	}
+	for true {
+		p = SkipJsonValueFast(bytes, p, end, nextDepth)
+		if p < 0 {
+			return -1
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return -1
+		}
+		if bytes[p] == b']' {
+			return p + 1
+		}
+		if bytes[p] != b',' {
+			return -1
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	-1
+}
+
+/// `@NoGC` fast path skipping & validating a JSON value (including duplicate-key rejection for
+/// objects with `<= 8` unescaped keys and `depth <= DEFAULT_JSON_MAX_DEPTH`).
+/// Returns `>= 0` (end index) on success, or `-1` to fall back to the full error-reporting scanner.
+@NoGC
+fun SkipJsonValueFast(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 {
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return -1
+	}
+	let b = bytes[p0]
+	if b == b'"' {
+		let q = ScanPlainJsonStringEnd(bytes, p0, end)
+		return if q >= 0 { q + 1 } else { -1 }
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		return ScanJsonNumberEnd(bytes, p0, end)
+	}
+	if b == b't' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'r' && bytes[p0 + 2] == b'u' && bytes[p0 + 3] == b'e' {
+			return p0 + 4
+		}
+		return -1
+	}
+	if b == b'f' {
+		if p0 + 5 <= end && bytes[p0 + 1] == b'a' && bytes[p0 + 2] == b'l' &&
+				bytes[p0 + 3] == b's' && bytes[p0 + 4] == b'e' {
+			return p0 + 5
+		}
+		return -1
+	}
+	if b == b'n' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'u' && bytes[p0 + 2] == b'l' && bytes[p0 + 3] == b'l' {
+			return p0 + 4
+		}
+		return -1
+	}
+	if b == b'{' {
+		return SkipJsonObjectFast(bytes, p0, end, depth + 1)
+	}
+	if b == b'[' {
+		return SkipJsonArrayFast(bytes, p0, end, depth + 1)
+	}
+	-1
+}
+
+fun SkipJsonObject(bytes: Slice[U8], p0: I64, end: I64, nextDepth: I64) -> I64 ! SearchError {
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return .Ok(p + 1)
+	}
+	var seen = ObjKeySet.New()
+	for true {
+		let ksp = try ScanJsonString(bytes, p, end)
+		try seen.Insert(bytes, ksp)
+		p = SkipJsonWs(bytes, ksp.nextPos, end)
+		if p >= end || bytes[p] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' after object key"))
+		}
+		p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated object"))
+		}
+		if bytes[p] == b'}' {
+			return .Ok(p + 1)
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in object"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated object"))
+}
+
+fun SkipJsonArray(bytes: Slice[U8], p0: I64, end: I64, nextDepth: I64) -> I64 ! SearchError {
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b']' {
+		return .Ok(p + 1)
+	}
+	for true {
+		p = try SkipJsonValue(bytes, p, end, nextDepth)
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated array"))
+		}
+		if bytes[p] == b']' {
+			return .Ok(p + 1)
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or ']' in array"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated array"))
+}
+
+/// Validates and skips one complete RFC 8259 JSON value starting at `pos`,
+/// enforcing `DEFAULT_JSON_MAX_DEPTH` and duplicate-key rejection. Returns the end index.
+fun SkipJsonValue(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 ! SearchError {
+	let fast = SkipJsonValueFast(bytes, pos, end, depth)
+	if fast >= 0 {
+		return .Ok(fast)
+	}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p0]
+	if b == b'"' {
+		let sp = try ScanJsonString(bytes, p0, end)
+		return .Ok(sp.nextPos)
+	}
+	if b == b'{' {
+		return SkipJsonObject(bytes, p0, end, depth + 1)
+	}
+	if b == b'[' {
+		return SkipJsonArray(bytes, p0, end, depth + 1)
+	}
+	if b == b't' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'r' && bytes[p0 + 2] == b'u' && bytes[p0 + 3] == b'e' {
+			return .Ok(p0 + 4)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed literal"))
+	}
+	if b == b'f' {
+		if p0 + 5 <= end && bytes[p0 + 1] == b'a' && bytes[p0 + 2] == b'l' &&
+				bytes[p0 + 3] == b's' && bytes[p0 + 4] == b'e' {
+			return .Ok(p0 + 5)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed literal"))
+	}
+	if b == b'n' {
+		if p0 + 4 <= end && bytes[p0 + 1] == b'u' && bytes[p0 + 2] == b'l' && bytes[p0 + 3] == b'l' {
+			return .Ok(p0 + 4)
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed literal"))
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p0, end)
+		return .Ok(ns.end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unexpected token"))
+}
+
+struct IdScanResult {
+	id: String
+	nextPos: I64
+}
+
+struct ScoreScanResult {
+	score: F64
+	nextPos: I64
+}
+
+struct OptI64ScanResult {
+	val: ?I64
+	nextPos: I64
+}
+
+fun ScanIdValue(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> IdScanResult ! SearchError {
+	let p = SkipJsonWs(bytes, pos, end)
+	if p >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p]
+	if b == b'"' {
+		let fastEnd = ScanPlainJsonStringEnd(bytes, p, end)
+		if fastEnd >= 0 {
+			return .Ok(IdScanResult{ id: String.FromBytes(bytes[p + 1..fastEnd]); nextPos: fastEnd + 1 })
+		}
+		let sp = try ScanJsonString(bytes, p, end)
+		let s = try DecodeJsonStrSpan(bytes, sp)
+		return .Ok(IdScanResult{ id: s; nextPos: sp.nextPos })
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p, end)
+		if !ns.isFloat {
+			if let .Some(n) = ParseI64Span(bytes, ns.start, ns.end) {
+				return .Ok(IdScanResult{ id: n.ToString(); nextPos: ns.end })
+			}
+		}
+		return .Ok(IdScanResult{ id: ""; nextPos: ns.end })
+	}
+	let nextP = try SkipJsonValue(bytes, p, end, depth)
+	.Ok(IdScanResult{ id: ""; nextPos: nextP })
+}
+
+fun ScanScoreValue(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> ScoreScanResult ! SearchError {
+	let p = SkipJsonWs(bytes, pos, end)
+	if p >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p]
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p, end)
+		if let .Some(v) = ParseSimpleF64(bytes, ns.start, ns.end) {
+			return .Ok(ScoreScanResult{ score: v; nextPos: ns.end })
+		}
+		let score = math.ParseF64(bytes[ns.start..ns.end]) ?? 0.0
+		return .Ok(ScoreScanResult{ score: score; nextPos: ns.end })
+	}
+	let nextP = try SkipJsonValue(bytes, p, end, depth)
+	.Ok(ScoreScanResult{ score: 0.0; nextPos: nextP })
+}
+
+fun ScanOptI64Value(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> OptI64ScanResult ! SearchError {
+	let p = SkipJsonWs(bytes, pos, end)
+	if p >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF"))
+	}
+	let b = bytes[p]
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		let ns = try ScanJsonNumber(bytes, p, end)
+		if !ns.isFloat {
+			return .Ok(OptI64ScanResult{ val: ParseI64Span(bytes, ns.start, ns.end); nextPos: ns.end })
+		}
+		return .Ok(OptI64ScanResult{ val: .None; nextPos: ns.end })
+	}
+	let nextP = try SkipJsonValue(bytes, p, end, depth)
+	.Ok(OptI64ScanResult{ val: .None; nextPos: nextP })
+}

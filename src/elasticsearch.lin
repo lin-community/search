@@ -101,18 +101,24 @@ pub fun BuildEsQueryBody(q: SearchQuery) -> String ! SearchError {
 /// Encodes an Elasticsearch / OpenSearch NDJSON `_bulk` body directly into `sb`.
 pub fun BuildEsBulkBodyInto(var sb: StringBuilder, index: String, docsJson: Slice[String]) -> Unit ! SearchError {
 	try ValidateIndex(index)
-	var actionSb = StringBuilder.WithCapacity(index.Len() + 32)
-	actionSb.Append(#"{"index":{"_index":"#)
+	if docsJson.Len() == 0 {
+		return .Ok(.())
+	}
+	var actionSb = StringBuilder.WithCapacity(index.Len() + 34)
+	actionSb.Append(#"\#n{"index":{"_index":"#)
 	AppendJsonString(var actionSb, index)
 	actionSb.Append("}}\n")
 	let actionLine = actionSb.Build()
-	var i: I64 = 0
+	let actionBytes = actionLine.Bytes()
+	sb.AppendSlice(actionBytes[1..actionBytes.Len()])
+	try AppendSingleLineJson(var sb, docsJson[0])
+	var i: I64 = 1
 	for i < docsJson.Len() {
-		sb.Append(actionLine)
+		sb.AppendSlice(actionBytes)
 		try AppendSingleLineJson(var sb, docsJson[i])
-		sb.AppendByte(b'\n')
 		i += 1
 	}
+	sb.AppendByte(b'\n')
 	.Ok(.())
 }
 
@@ -173,7 +179,7 @@ pub fun CheckEsBulkResponse(raw: String) -> Unit ! SearchError {
 
 /// Parses an Elasticsearch / OpenSearch `POST /<index>/_search` JSON response using the zero-DOM SIMD scanner.
 pub fun ParseEsSearchResponse(raw: String) -> SearchResult ! SearchError {
-	let hits = List[SearchHit].WithCapacity(16)
+	let hits = List[SearchHit].WithCapacity(EstimateHitCap(raw.Len()))
 	ParseEsSearchResponseInto(raw, hits)
 }
 

@@ -216,18 +216,38 @@ pub fun ParseJsonBounded(raw: String) -> json.Value ! SearchError {
 	}
 }
 
-/// Appends a quoted, RFC 8259 escaped JSON string directly into `sb` using SIMD scan.
-pub fun AppendJsonString(var sb: StringBuilder, s: String) {
-	sb.AppendByte(b'"')
+/// Estimates initial `SearchHit` list capacity from raw JSON response length to avoid reallocs.
+@Inline
+fun EstimateHitCap(rawLen: I64) -> I64 {
+	if rawLen <= 1024 {
+		return 16
+	}
+	let est = rawLen / 64
+	if est < 16 {
+		16
+	} else if est > 256 {
+		256
+	} else {
+		est
+	}
+}
+
+/// Appends RFC 8259 escaped JSON string contents (without outer quotes) directly into `sb`.
+@Inline
+fun AppendJsonStringContents(var sb: StringBuilder, s: String) {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
+	if n == 0 {
+		return
+	}
+	let first = FindJsonEscapeOrQuote(bytes, 0, n)
+	if first >= n {
+		sb.AppendSlice(bytes)
+		return
+	}
 	var start: I64 = 0
-	var i: I64 = 0
-	for i < n {
-		let next = FindJsonEscapeOrQuote(bytes, i, n)
-		if next >= n {
-			break
-		}
+	var next = first
+	for next < n {
 		if next > start {
 			sb.AppendSlice(bytes[start..next])
 		}
@@ -252,11 +272,21 @@ pub fun AppendJsonString(var sb: StringBuilder, s: String) {
 			sb.AppendByte(HEX_DIGITS[(b & 0x0fu8) as I64])
 		}
 		start = next + 1
-		i = start
+		if start >= n {
+			break
+		}
+		next = FindJsonEscapeOrQuote(bytes, start, n)
 	}
 	if start < n {
 		sb.AppendSlice(bytes[start..n])
 	}
+}
+
+/// Appends a quoted, RFC 8259 escaped JSON string directly into `sb` using SIMD scan.
+@Inline
+pub fun AppendJsonString(var sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	AppendJsonStringContents(var sb, s)
 	sb.AppendByte(b'"')
 }
 
@@ -268,11 +298,15 @@ pub fun AppendSingleLineJson(var sb: StringBuilder, doc: String) -> Unit ! Searc
 	let raw = doc.Bytes()
 	var lo: I64 = 0
 	var hi = raw.Len()
-	for lo < hi && (raw[lo] == b' ' || raw[lo] == b'\t' || raw[lo] == b'\n' || raw[lo] == b'\r') {
-		lo += 1
+	if lo < hi && raw[lo] <= b' ' {
+		for lo < hi && (raw[lo] == b' ' || raw[lo] == b'\t' || raw[lo] == b'\n' || raw[lo] == b'\r') {
+			lo += 1
+		}
 	}
-	for hi > lo && (raw[hi - 1] == b' ' || raw[hi - 1] == b'\t' || raw[hi - 1] == b'\n' || raw[hi - 1] == b'\r') {
-		hi -= 1
+	if hi > lo && raw[hi - 1] <= b' ' {
+		for hi > lo && (raw[hi - 1] == b' ' || raw[hi - 1] == b'\t' || raw[hi - 1] == b'\n' || raw[hi - 1] == b'\r') {
+			hi -= 1
+		}
 	}
 	if lo >= hi {
 		return .Err(SearchError.New(.Parse, "document JSON must not be empty"))

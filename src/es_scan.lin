@@ -1,0 +1,445 @@
+//! Zero-DOM single-pass streaming response parser for Elasticsearch / OpenSearch 8.x responses.
+
+/// `@NoGC` fast path spans for a common Elasticsearch hit object (`<= 8` unescaped keys).
+struct FastEsHitSpans {
+	hitEnd: I64 = 0
+	idStart: I64 = -1
+	idEnd: I64 = -1
+	score: F64 = 0.0
+	srcStart: I64 = -1
+	srcEnd: I64 = -1
+	ok: Bool = false
+}
+
+@NoGC
+fun ScanEsHitFast(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> FastEsHitSpans {
+	let fail = FastEsHitSpans{}
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end || bytes[p0] != b'{' {
+		return fail
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return fail
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return FastEsHitSpans{ hitEnd: p + 1; ok: true }
+	}
+	var packed: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var cnt: I64 = 0
+	var idStart: I64 = -1
+	var idEnd: I64 = -1
+	var score = 0.0
+	var srcStart: I64 = -1
+	var srcEnd: I64 = -1
+	for true {
+		let q = ScanPlainJsonStringEnd(bytes, p, end)
+		if q < 0 {
+			return fail
+		}
+		let ks = p + 1
+		let kl = q - ks
+		var i: I64 = 0
+		for i < cnt {
+			let pv = packed[i]
+			if (pv & 0xFFFFFFFF) == kl && SpansEqual(bytes, pv >> 32, ks, kl) {
+				return fail
+			}
+			i += 1
+		}
+		if cnt >= 8 {
+			return fail
+		}
+		packed[cnt] = (ks << 32) | (kl & 0xFFFFFFFF)
+		cnt += 1
+		p = SkipJsonWs(bytes, q + 1, end)
+		if p >= end || bytes[p] != b':' {
+			return fail
+		}
+		let vp = SkipJsonWs(bytes, p + 1, end)
+		if vp >= end {
+			return fail
+		}
+		let vb = bytes[vp]
+		if kl == 3 && bytes[ks] == b'_' && bytes[ks + 1] == b'i' && bytes[ks + 2] == b'd' {
+			if vb == b'"' {
+				let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+				if vq < 0 {
+					return fail
+				}
+				idStart = vp + 1
+				idEnd = vq
+				p = vq + 1
+			} else if vb >= b'0' && vb <= b'9' {
+				let ne = ScanJsonNumberEnd(bytes, vp, end)
+				if ne < 0 || ne - vp > 18 {
+					return fail
+				}
+				var j = vp
+				for j < ne {
+					let c = bytes[j]
+					if c == b'.' || c == b'e' || c == b'E' {
+						return fail
+					}
+					j += 1
+				}
+				idStart = vp
+				idEnd = ne
+				p = ne
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if kl == 6 && bytes[ks] == b'_' && bytes[ks + 1] == b's' && bytes[ks + 2] == b'c' &&
+				bytes[ks + 3] == b'o' && bytes[ks + 4] == b'r' && bytes[ks + 5] == b'e' {
+			if vb == b'-' || (vb >= b'0' && vb <= b'9') {
+				let sr = ScanFastScore(bytes, vp, end)
+				if sr.nextPos < 0 {
+					return fail
+				}
+				score = sr.score
+				p = sr.nextPos
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if kl == 7 && bytes[ks] == b'_' && bytes[ks + 1] == b's' && bytes[ks + 2] == b'o' &&
+				bytes[ks + 3] == b'u' && bytes[ks + 4] == b'r' && bytes[ks + 5] == b'c' &&
+				bytes[ks + 6] == b'e' {
+			let ve = if vb == b'{' {
+				SkipJsonObjectFast(bytes, vp, end, nextDepth + 1)
+			} else {
+				SkipJsonValueFast(bytes, vp, end, nextDepth)
+			}
+			if ve < 0 {
+				return fail
+			}
+			srcStart = vp
+			srcEnd = ve
+			p = ve
+		} else if vb == b'"' {
+			let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+			if vq < 0 {
+				return fail
+			}
+			p = vq + 1
+		} else {
+			p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+			if p < 0 {
+				return fail
+			}
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return fail
+		}
+		if bytes[p] == b'}' {
+			return FastEsHitSpans{
+				hitEnd: p + 1
+				idStart: idStart
+				idEnd: idEnd
+				score: score
+				srcStart: srcStart
+				srcEnd: srcEnd
+				ok: true
+			}
+		}
+		if bytes[p] != b',' {
+			return fail
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	fail
+}
+
+/// Slow-path scanner for one Elasticsearch hit JSON object, pushing directly into `dstHits`.
+fun ScanEsHitSlowInto(bytes: Slice[U8], pos: I64, end: I64, depth: I64, dstHits: List[SearchHit]) -> I64 ! SearchError {
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF in ES hits"))
+	}
+	if bytes[p0] != b'{' {
+		let vEnd = try SkipJsonValue(bytes, p0, end, depth)
+		dstHits.Push(SearchHit{ id: ""; score: 0.0; sourceJson: "{}" })
+		return .Ok(vEnd)
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		dstHits.Push(SearchHit{ id: ""; score: 0.0; sourceJson: "{}" })
+		return .Ok(p + 1)
+	}
+	var seen = ObjKeySet.New()
+	var id = ""
+	var score = 0.0
+	var srcStart: I64 = -1
+	var srcEnd: I64 = -1
+	for true {
+		let ksp = try ScanJsonString(bytes, p, end)
+		try seen.Insert(bytes, ksp)
+		p = SkipJsonWs(bytes, ksp.nextPos, end)
+		if p >= end || bytes[p] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in ES hit"))
+		}
+		if try KeyEquals(bytes, ksp, b"_id") {
+			let r = try ScanIdValue(bytes, p + 1, end, nextDepth)
+			id = r.id
+			p = r.nextPos
+		} else if try KeyEquals(bytes, ksp, b"_score") {
+			let r = try ScanScoreValue(bytes, p + 1, end, nextDepth)
+			score = r.score
+			p = r.nextPos
+		} else if try KeyEquals(bytes, ksp, b"_source") {
+			let vs = SkipJsonWs(bytes, p + 1, end)
+			let ve = try SkipJsonValue(bytes, vs, end, nextDepth)
+			srcStart = vs
+			srcEnd = ve
+			p = ve
+		} else {
+			p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated ES hit"))
+		}
+		if bytes[p] == b'}' {
+			let sourceJson = if srcStart >= 0 {
+				String.FromBytes(bytes[srcStart..srcEnd])
+			} else {
+				"{}"
+			}
+			dstHits.Push(SearchHit{ id: id; score: score; sourceJson: sourceJson })
+			return .Ok(p + 1)
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in ES hit"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated ES hit"))
+}
+
+/// Scans Elasticsearch `hits.total` (either `{"value": N, ...}` or legacy integer `N`).
+fun ScanEsTotal(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> OptI64ScanResult ! SearchError {
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF in hits.total"))
+	}
+	if bytes[p0] != b'{' {
+		return ScanOptI64Value(bytes, p0, end, depth)
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return .Ok(OptI64ScanResult{ val: .None; nextPos: p + 1 })
+	}
+	var seen = ObjKeySet.New()
+	var val: ?I64 = .None
+	for true {
+		let ksp = try ScanJsonString(bytes, p, end)
+		try seen.Insert(bytes, ksp)
+		p = SkipJsonWs(bytes, ksp.nextPos, end)
+		if p >= end || bytes[p] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in hits.total"))
+		}
+		if try KeyEquals(bytes, ksp, b"value") {
+			let r = try ScanOptI64Value(bytes, p + 1, end, nextDepth)
+			val = r.val
+			p = r.nextPos
+		} else {
+			p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.total"))
+		}
+		if bytes[p] == b'}' {
+			return .Ok(OptI64ScanResult{ val: val; nextPos: p + 1 })
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in hits.total"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.total"))
+}
+
+struct EsHitsEnvelopeResult {
+	hasHitsArr: Bool
+	totalOpt: ?I64
+	nextPos: I64
+}
+
+fun ScanEsHitsArray(bytes: Slice[U8], pos: I64, end: I64, dstHits: List[SearchHit]) -> I64 ! SearchError {
+	let ap = SkipJsonWs(bytes, pos, end)
+	if ap >= end || bytes[ap] != b'[' {
+		_ = try SkipJsonValue(bytes, ap, end, 2)
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits.hits' array"))
+	}
+	var ep = SkipJsonWs(bytes, ap + 1, end)
+	if ep < end && bytes[ep] == b']' {
+		return .Ok(ep + 1)
+	}
+	for true {
+		let fast = ScanEsHitFast(bytes, ep, end, 3)
+		if fast.ok {
+			let id = if fast.idStart >= 0 {
+				String.FromBytes(bytes[fast.idStart..fast.idEnd])
+			} else {
+				""
+			}
+			let sourceJson = if fast.srcStart >= 0 {
+				String.FromBytes(bytes[fast.srcStart..fast.srcEnd])
+			} else {
+				"{}"
+			}
+			dstHits.Push(SearchHit{ id: id; score: fast.score; sourceJson: sourceJson })
+			ep = fast.hitEnd
+		} else {
+			ep = try ScanEsHitSlowInto(bytes, ep, end, 3, dstHits)
+		}
+		ep = SkipJsonWs(bytes, ep, end)
+		if ep >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.hits"))
+		}
+		if bytes[ep] == b']' {
+			return .Ok(ep + 1)
+		}
+		if bytes[ep] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or ']'"))
+		}
+		ep = SkipJsonWs(bytes, ep + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits.hits"))
+}
+
+fun ScanEsHitsEnvelope(
+	bytes: Slice[U8],
+	pos: I64,
+	end: I64,
+	dstHits: List[SearchHit],
+) -> EsHitsEnvelopeResult ! SearchError {
+	let hp = SkipJsonWs(bytes, pos, end)
+	if hp >= end || bytes[hp] != b'{' {
+		_ = try SkipJsonValue(bytes, hp, end, 1)
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits' object"))
+	}
+	var ip = SkipJsonWs(bytes, hp + 1, end)
+	if ip < end && bytes[ip] == b'}' {
+		return .Ok(EsHitsEnvelopeResult{ hasHitsArr: false; totalOpt: .None; nextPos: ip + 1 })
+	}
+	var innerSeen = ObjKeySet.New()
+	var hasHitsArr = false
+	var totalOpt: ?I64 = .None
+	for true {
+		let iksp = try ScanJsonString(bytes, ip, end)
+		try innerSeen.Insert(bytes, iksp)
+		ip = SkipJsonWs(bytes, iksp.nextPos, end)
+		if ip >= end || bytes[ip] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in hits"))
+		}
+		if try KeyEquals(bytes, iksp, b"total") {
+			let tr = try ScanEsTotal(bytes, ip + 1, end, 2)
+			totalOpt = tr.val
+			ip = tr.nextPos
+		} else if try KeyEquals(bytes, iksp, b"hits") {
+			hasHitsArr = true
+			ip = try ScanEsHitsArray(bytes, ip + 1, end, dstHits)
+		} else {
+			ip = try SkipJsonValue(bytes, ip + 1, end, 2)
+		}
+		ip = SkipJsonWs(bytes, ip, end)
+		if ip >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits object"))
+		}
+		if bytes[ip] == b'}' {
+			return .Ok(EsHitsEnvelopeResult{ hasHitsArr: hasHitsArr; totalOpt: totalOpt; nextPos: ip + 1 })
+		}
+		if bytes[ip] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in hits"))
+		}
+		ip = SkipJsonWs(bytes, ip + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits object"))
+}
+
+/// Zero-DOM single-pass streaming parser for Elasticsearch / OpenSearch `POST /<index>/_search` responses.
+/// Clears and populates caller-provided `dstHits` so hit storage can be reused across queries.
+pub fun ParseEsSearchResponseInto(raw: String, dstHits: List[SearchHit]) -> SearchResult ! SearchError {
+	dstHits.Clear()
+	let bytes = raw.Bytes()
+	let end = bytes.Len()
+	var p = SkipJsonWs(bytes, 0, end)
+	if p >= end || bytes[p] != b'{' {
+		_ = try SkipJsonValue(bytes, 0, end, 0)
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response must be a JSON object"))
+	}
+	p = SkipJsonWs(bytes, p + 1, end)
+	var seen = ObjKeySet.New()
+	var hasHitsObj = false
+	var hasHitsArr = false
+	var totalOpt: ?I64 = .None
+	var tookMs: I64 = 0
+	if p < end && bytes[p] == b'}' {
+		p += 1
+	} else {
+		for true {
+			let ksp = try ScanJsonString(bytes, p, end)
+			try seen.Insert(bytes, ksp)
+			p = SkipJsonWs(bytes, ksp.nextPos, end)
+			if p >= end || bytes[p] != b':' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':'"))
+			}
+			if try KeyEquals(bytes, ksp, b"took") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					tookMs = v
+				}
+				p = r.nextPos
+			} else if try KeyEquals(bytes, ksp, b"hits") {
+				hasHitsObj = true
+				let env = try ScanEsHitsEnvelope(bytes, p + 1, end, dstHits)
+				hasHitsArr = env.hasHitsArr
+				totalOpt = env.totalOpt
+				p = env.nextPos
+			} else {
+				p = try SkipJsonValue(bytes, p + 1, end, 1)
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated root object"))
+			}
+			if bytes[p] == b'}' {
+				p += 1
+				break
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}'"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+	}
+	p = SkipJsonWs(bytes, p, end)
+	if p != end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: trailing characters"))
+	}
+	if !hasHitsObj {
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits' object"))
+	}
+	if !hasHitsArr {
+		return .Err(SearchError.New(.Parse, "Elasticsearch search response missing 'hits.hits' array"))
+	}
+	let total = totalOpt ?? dstHits.Len()
+	.Ok(SearchResult{ hits: dstHits; total: total; tookMs: tookMs })
+}

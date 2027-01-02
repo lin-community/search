@@ -118,7 +118,7 @@ fun HandleMockSearch(head: String, body: String) -> struct(I64, String, String) 
 	let path = parts[1]
 	let auth = ReqHeader(head, "Authorization")
 	let ua = ReqHeader(head, "User-Agent")
-	if ua != "lin-search/0.1.4" {
+	if ua != "lin-search/0.1.6" {
 		return .(400, "Bad Request", #"{"error":"unexpected user-agent: "# + ua + "\"}")
 	}
 

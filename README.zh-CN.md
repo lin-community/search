@@ -10,11 +10,11 @@
   - `CreateIndex` / `CreateIndexWithPrimaryKey` / `DeleteIndex`
   - `IndexDocs` / `Bulk`（Meilisearch 发送 JSON 数组批量写入；Elasticsearch 发送 NDJSON `_bulk` 并检查部分失败项 `errors: true`）
   - `Search` / `GetDoc` / `DeleteDoc` / `Close`
-- **Elasticsearch 扩展（`src/es_ext.lin`）**：指标与分桶聚合（`Terms`、`Avg`、`Sum`、`Min`、`Max`、`Cardinality`、`DateHistogram` 及嵌套 `WithSubAgg`）、`EsHighlightSpec`、索引映射（`EsIndexMapping` / `EsFieldMapping` / `BuildEsMappingBody`）以及混合 `Index`/`Create`/`Update`/`Delete` NDJSON 批量编解码（`BuildEsMixedBulkBody`、`ParseEsBulkResponse`）。
+- **Elasticsearch 扩展（`src/es_ext.lin`、`src/es_mapping_bulk.lin`）**：指标与分桶聚合（`Terms`、`Avg`、`Sum`、`Min`、`Max`、`Cardinality`、`DateHistogram` 及嵌套 `WithSubAgg`）、`EsHighlightSpec`、索引映射（`EsIndexMapping` / `EsFieldMapping` / `BuildEsMappingBody`）以及混合 `Index`/`Create`/`Update`/`Delete` NDJSON 批量编解码（`BuildEsMixedBulkBody`、`ParseEsBulkResponse`）。
 - **Meilisearch 扩展（`src/meili_ext.lin`）**：分面检索与高亮查询/响应解析辅助（`MeiliFacetQuery`、`MeiliFacetResult`、`BuildMeiliFacetQueryBody`、`ParseMeiliFacetResponse`）。
-- **零 DOM 流式 JSON 扫描器（`src/json_scan.lin`）**：`@NoGC` 64 位 SWAR 单趟 RFC 8259 解析核，支撑 `ParseMeiliSearchResponse`、`ParseEsSearchResponse` 及可复用缓冲的 `ParseMeiliSearchResponseInto` / `ParseEsSearchResponseInto`——无需构造 `json.Value` DOM 树或二次 `Stringify()`，同时在每一层严格执行 `maxDepth = 64` 与重复键拒绝。
+- **零 DOM 流式 JSON 扫描器（`src/json_scan.lin`、`src/json_decode.lin`、`src/json_skip.lin`、`src/meili_scan.lin`、`src/es_scan.lin`）**：`@NoGC` 64 位 SWAR 单趟 RFC 8259 解析核，结合单趟精确 Clinger 小数分值解析，支撑 `ParseMeiliSearchResponse`、`ParseEsSearchResponse` 及可复用缓冲的 `ParseMeiliSearchResponseInto` / `ParseEsSearchResponseInto`——无需构造 `json.Value` DOM 树或二次 `Stringify()`，同时在每一层严格执行 `maxDepth = 64` 与重复键拒绝。
 - **单趟扩展解析与缓冲复用**：`ParseEsSearchResponseWithExt` 与 `ParseMeiliFacetResponse` 消除重复 JSON 解析；新增 `BuildMeiliQueryBodyInto`、`BuildEsQueryBodyInto` 与 `BuildEsBulkBodyInto` 支持复用 `StringBuilder`。
-- **Sans-IO 分层**：`errors.lin`、`types.lin`、`json_scan.lin`、`meilisearch.lin`、`elasticsearch.lin`、`es_ext.lin`、`meili_ext.lin` 为零网络依赖的纯核心，HTTP 传输层隔离在 `@file:When(BuildTarget.HAS_NET)` 的 `client.lin` 中。
+- **Sans-IO 分层**：`errors.lin`、`types.lin`、`json_scan.lin`、`json_decode.lin`、`json_skip.lin`、`meili_scan.lin`、`es_scan.lin`、`meilisearch.lin`、`elasticsearch.lin`、`es_ext.lin`、`es_mapping_bulk.lin`、`meili_ext.lin` 为零网络依赖的纯核心，HTTP 传输层隔离在 `@file:When(BuildTarget.HAS_NET)` 的 `client.lin` 中。
 - **默认安全约束**：
   - `baseUrl` 仅允许 `http://` 与 `https://` 且必须包含主机名，拒绝 `file://`、`javascript:`、`data:`、内嵌 `user:pass@`、`?`/`#`/`\` 及控制字节。
   - `apiKey`、`basicUser`、`basicPass` 严拒 `\r`、`\n`、`\0`（`basicUser` 同时拒绝 `:`）。
@@ -31,7 +31,7 @@
 
 ```toml
 [dependencies]
-"lin-community/search" = "0.1.4"
+"lin-community/search" = "0.1.6"
 ```
 
 ## 快速开始
@@ -79,16 +79,16 @@ for hit in res.hits {
 
 ## 性能基准
 
-测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`（对比 `0.1.3` DOM+`Stringify` 基线与 `0.1.4` 零 DOM `@NoGC` SWAR 流式解析）：
+测于 Apple Silicon（`aarch64-macos`）、Lin `0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`（对比 `0.1.5` 基线与 `0.1.6` 模块化 SWAR + 单趟分值解析优化）：
 
-| 基准用例 | `0.1.3` 基线 | `0.1.4` 优化后 | 提速 | 吞吐 | B/op | allocs/op |
+| 基准用例 | `0.1.5` 基线 | `0.1.6` 优化后 | 变化 | 吞吐 | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchBuildMeiliQuery` | 513.8 ns | 572.2 ns | 0.90× | - | 153 B | 2 |
-| `BenchBuildEsBulk100` | 19.2 us | **15.4 us** | **1.25×** | **598.7 MB/s** | 10.1 KB | 4 |
-| `BenchParseMeiliHits100` | 332.4 us | **67.7 us** | **4.91×** | **115.9 MB/s** | 20.5 KB（原 108.7 KB） | 206（原 713） |
-| `BenchParseMeiliHits100Into` | 332.4 us | **65.6 us** | **5.07×** | **119.6 MB/s** | **10.9 KB** | **201** |
-| `BenchParseEsHits100` | 418.6 us | **82.2 us** | **5.09×** | **124.6 MB/s** | 17.5 KB（原 173.2 KB） | 207（原 1024） |
-| `BenchParseEsHits100Into` | 418.6 us | **79.3 us** | **5.28×** | **129.3 MB/s** | **7.9 KB** | **201** |
+| `BenchBuildMeiliQuery` | 569.1 ns | **550.3 ns** | **-3.3%** | - | 153 B | 2 |
+| `BenchBuildEsBulk100` | 16.8 us | **15.2 us** | **-9.3%** | **606.2 MB/s** | 10.1 KB | 4 |
+| `BenchParseMeiliHits100` | 65.1 us | **60.9 us** | **-6.5%** | **128.8 MB/s** | **15.9 KB**（原 20.5 KB） | **202**（原 207） |
+| `BenchParseMeiliHits100Into` | 63.2 us | **59.7 us** | **-5.6%** | **131.4 MB/s** | 10.9 KB | 202 |
+| `BenchParseEsHits100` | 79.0 us | **75.9 us** | **-3.9%** | **135.0 MB/s** | **14.2 KB**（原 17.6 KB） | **199**（原 208） |
+| `BenchParseEsHits100Into` | 77.4 us | **73.7 us** | **-4.9%** | **139.1 MB/s** | **7.7 KB** | **197** |
 
 ## Known Limitations
 

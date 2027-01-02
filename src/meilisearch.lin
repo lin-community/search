@@ -54,29 +54,30 @@ pub fun BuildMeiliCreateIndexBody(index: String, primaryKey: String) -> String !
 @Inline
 pub fun BuildMeiliQueryBodyInto(var sb: StringBuilder, q: SearchQuery) -> Unit ! SearchError {
 	try ValidateQuery(q)
-	sb.Append(#"{"q":"#)
-	AppendJsonString(var sb, q.query)
-	sb.Append(#","limit":"#)
+	sb.Append(#"{"q":""#)
+	AppendJsonStringContents(var sb, q.query)
+	sb.Append(#"","limit":"#)
 	sb.AppendI64(q.limit)
 	sb.Append(#","offset":"#)
 	sb.AppendI64(q.offset)
 	if q.filter.Len() > 0 {
-		sb.Append(#","filter":"#)
-		AppendJsonString(var sb, q.filter)
+		sb.Append(#","filter":""#)
+		AppendJsonStringContents(var sb, q.filter)
+		sb.AppendByte(b'"')
 	}
 	if q.sort.Len() > 0 {
-		sb.Append(#","sort":["#)
-		var i: I64 = 0
+		sb.Append(#","sort":[""#)
+		AppendJsonStringContents(var sb, q.sort[0])
+		var i: I64 = 1
 		for i < q.sort.Len() {
-			if i > 0 {
-				sb.AppendByte(b',')
-			}
-			AppendJsonString(var sb, q.sort[i])
+			sb.Append(#"",""#)
+			AppendJsonStringContents(var sb, q.sort[i])
 			i += 1
 		}
-		sb.AppendByte(b']')
+		sb.Append("\"]}")
+	} else {
+		sb.AppendByte(b'}')
 	}
-	sb.AppendByte(b'}')
 	.Ok(.())
 }
 
@@ -119,7 +120,7 @@ pub fun BuildMeiliDocsBody(docsJson: List[String]) -> String ! SearchError {
 
 /// Parses a Meilisearch `POST /indexes/<index>/search` JSON response using the zero-DOM SIMD scanner.
 pub fun ParseMeiliSearchResponse(raw: String) -> SearchResult ! SearchError {
-	let hits = List[SearchHit].WithCapacity(16)
+	let hits = List[SearchHit].WithCapacity(EstimateHitCap(raw.Len()))
 	ParseMeiliSearchResponseInto(raw, hits)
 }
 

@@ -1,0 +1,345 @@
+//! Zero-DOM single-pass streaming response parser for Meilisearch v1 search responses.
+
+/// `@NoGC` fast path spans for a common Meilisearch hit object (`<= 8` unescaped keys,
+/// plain string or non-negative integer `id`, numeric `_rankingScore`).
+struct FastMeiliHitSpans {
+	hitStart: I64
+	hitEnd: I64
+	idStart: I64
+	idEnd: I64
+	score: F64
+	ok: Bool
+}
+
+@NoGC
+fun FastMeiliHitEmpty(hitStart: I64, hitEnd: I64, ok: Bool) -> FastMeiliHitSpans {
+	FastMeiliHitSpans{
+		hitStart: hitStart
+		hitEnd: hitEnd
+		idStart: -1
+		idEnd: -1
+		score: 0.0
+		ok: ok
+	}
+}
+
+@NoGC
+fun ScanMeiliHitFast(bytes: Slice[U8], pos: I64, end: I64, depth: I64) -> FastMeiliHitSpans {
+	let fail = FastMeiliHitEmpty(0, 0, false)
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end || bytes[p0] != b'{' {
+		return fail
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return fail
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		return FastMeiliHitEmpty(p0, p + 1, true)
+	}
+	var packed: Array[I64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var cnt: I64 = 0
+	var idStart: I64 = -1
+	var idEnd: I64 = -1
+	var score = 0.0
+	for true {
+		let q = ScanPlainJsonStringEnd(bytes, p, end)
+		if q < 0 {
+			return fail
+		}
+		let ks = p + 1
+		let kl = q - ks
+		var i: I64 = 0
+		for i < cnt {
+			let pv = packed[i]
+			if (pv & 0xFFFFFFFF) == kl && SpansEqual(bytes, pv >> 32, ks, kl) {
+				return fail
+			}
+			i += 1
+		}
+		if cnt >= 8 {
+			return fail
+		}
+		packed[cnt] = (ks << 32) | (kl & 0xFFFFFFFF)
+		cnt += 1
+		p = SkipJsonWs(bytes, q + 1, end)
+		if p >= end || bytes[p] != b':' {
+			return fail
+		}
+		let vp = SkipJsonWs(bytes, p + 1, end)
+		if vp >= end {
+			return fail
+		}
+		let vb = bytes[vp]
+		if kl == 2 && bytes[ks] == b'i' && bytes[ks + 1] == b'd' {
+			if vb == b'"' {
+				let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+				if vq < 0 {
+					return fail
+				}
+				idStart = vp + 1
+				idEnd = vq
+				p = vq + 1
+			} else if vb >= b'0' && vb <= b'9' {
+				let ne = ScanJsonNumberEnd(bytes, vp, end)
+				if ne < 0 || ne - vp > 18 {
+					return fail
+				}
+				var j = vp
+				for j < ne {
+					let c = bytes[j]
+					if c == b'.' || c == b'e' || c == b'E' {
+						return fail
+					}
+					j += 1
+				}
+				idStart = vp
+				idEnd = ne
+				p = ne
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if kl == 13 && bytes[ks] == b'_' && SpanEqualsBytes(bytes, ks, q, b"_rankingScore") {
+			if vb == b'-' || (vb >= b'0' && vb <= b'9') {
+				let sr = ScanFastScore(bytes, vp, end)
+				if sr.nextPos < 0 {
+					return fail
+				}
+				score = sr.score
+				p = sr.nextPos
+			} else {
+				p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+				if p < 0 {
+					return fail
+				}
+			}
+		} else if vb == b'"' {
+			let vq = ScanPlainJsonStringEnd(bytes, vp, end)
+			if vq < 0 {
+				return fail
+			}
+			p = vq + 1
+		} else {
+			p = SkipJsonValueFast(bytes, vp, end, nextDepth)
+			if p < 0 {
+				return fail
+			}
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return fail
+		}
+		if bytes[p] == b'}' {
+			return FastMeiliHitSpans{
+				hitStart: p0
+				hitEnd: p + 1
+				idStart: idStart
+				idEnd: idEnd
+				score: score
+				ok: true
+			}
+		}
+		if bytes[p] != b',' {
+			return fail
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	fail
+}
+
+/// Slow-path scanner for one Meilisearch hit JSON value, pushing directly into `dstHits`.
+fun ScanMeiliHitSlowInto(
+	bytes: Slice[U8],
+	pos: I64,
+	end: I64,
+	depth: I64,
+	dstHits: List[SearchHit],
+) -> I64 ! SearchError {
+	let p0 = SkipJsonWs(bytes, pos, end)
+	if p0 >= end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unexpected EOF in hits"))
+	}
+	if bytes[p0] != b'{' {
+		let vEnd = try SkipJsonValue(bytes, p0, end, depth)
+		dstHits.Push(SearchHit{ id: ""; score: 0.0; sourceJson: String.FromBytes(bytes[p0..vEnd]) })
+		return .Ok(vEnd)
+	}
+	let nextDepth = depth + 1
+	if nextDepth > DEFAULT_JSON_MAX_DEPTH {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: max nesting depth exceeded"))
+	}
+	var p = SkipJsonWs(bytes, p0 + 1, end)
+	if p < end && bytes[p] == b'}' {
+		let vEnd = p + 1
+		dstHits.Push(SearchHit{ id: ""; score: 0.0; sourceJson: String.FromBytes(bytes[p0..vEnd]) })
+		return .Ok(vEnd)
+	}
+	var seen = ObjKeySet.New()
+	var id = ""
+	var score = 0.0
+	for true {
+		let ksp = try ScanJsonString(bytes, p, end)
+		try seen.Insert(bytes, ksp)
+		p = SkipJsonWs(bytes, ksp.nextPos, end)
+		if p >= end || bytes[p] != b':' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':' in hit object"))
+		}
+		if try KeyEquals(bytes, ksp, b"id") {
+			let r = try ScanIdValue(bytes, p + 1, end, nextDepth)
+			id = r.id
+			p = r.nextPos
+		} else if try KeyEquals(bytes, ksp, b"_rankingScore") {
+			let r = try ScanScoreValue(bytes, p + 1, end, nextDepth)
+			score = r.score
+			p = r.nextPos
+		} else {
+			p = try SkipJsonValue(bytes, p + 1, end, nextDepth)
+		}
+		p = SkipJsonWs(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hit object"))
+		}
+		if bytes[p] == b'}' {
+			let vEnd = p + 1
+			dstHits.Push(SearchHit{ id: id; score: score; sourceJson: String.FromBytes(bytes[p0..vEnd]) })
+			return .Ok(vEnd)
+		}
+		if bytes[p] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}' in hit object"))
+		}
+		p = SkipJsonWs(bytes, p + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated hit object"))
+}
+
+fun ScanMeiliHitsArray(bytes: Slice[U8], pos: I64, end: I64, dstHits: List[SearchHit]) -> I64 ! SearchError {
+	let ap = SkipJsonWs(bytes, pos, end)
+	if ap >= end || bytes[ap] != b'[' {
+		_ = try SkipJsonValue(bytes, ap, end, 1)
+		return .Err(SearchError.New(.Parse, "Meilisearch search response missing 'hits' array"))
+	}
+	var ep = SkipJsonWs(bytes, ap + 1, end)
+	if ep < end && bytes[ep] == b']' {
+		return .Ok(ep + 1)
+	}
+	for true {
+		let fast = ScanMeiliHitFast(bytes, ep, end, 2)
+		if fast.ok {
+			let id = if fast.idStart >= 0 {
+				String.FromBytes(bytes[fast.idStart..fast.idEnd])
+			} else {
+				""
+			}
+			dstHits.Push(SearchHit{
+				id: id
+				score: fast.score
+				sourceJson: String.FromBytes(bytes[fast.hitStart..fast.hitEnd])
+			})
+			ep = fast.hitEnd
+		} else {
+			ep = try ScanMeiliHitSlowInto(bytes, ep, end, 2, dstHits)
+		}
+		ep = SkipJsonWs(bytes, ep, end)
+		if ep >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits array"))
+		}
+		if bytes[ep] == b']' {
+			return .Ok(ep + 1)
+		}
+		if bytes[ep] != b',' {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or ']' in hits"))
+		}
+		ep = SkipJsonWs(bytes, ep + 1, end)
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated hits array"))
+}
+
+/// Zero-DOM single-pass streaming parser for Meilisearch `POST /indexes/<index>/search` responses.
+/// Clears and populates caller-provided `dstHits` so hit storage can be reused across queries.
+pub fun ParseMeiliSearchResponseInto(raw: String, dstHits: List[SearchHit]) -> SearchResult ! SearchError {
+	dstHits.Clear()
+	let bytes = raw.Bytes()
+	let end = bytes.Len()
+	var p = SkipJsonWs(bytes, 0, end)
+	if p >= end || bytes[p] != b'{' {
+		_ = try SkipJsonValue(bytes, 0, end, 0)
+		return .Err(SearchError.New(.Parse, "Meilisearch search response must be a JSON object"))
+	}
+	p = SkipJsonWs(bytes, p + 1, end)
+	var seen = ObjKeySet.New()
+	var hasHits = false
+	var hasTotalHits = false
+	var totalHits: I64 = 0
+	var hasEstTotal = false
+	var estTotal: I64 = 0
+	var tookMs: I64 = 0
+	if p < end && bytes[p] == b'}' {
+		p += 1
+	} else {
+		for true {
+			let ksp = try ScanJsonString(bytes, p, end)
+			try seen.Insert(bytes, ksp)
+			p = SkipJsonWs(bytes, ksp.nextPos, end)
+			if p >= end || bytes[p] != b':' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ':'"))
+			}
+			if try KeyEquals(bytes, ksp, b"hits") {
+				hasHits = true
+				p = try ScanMeiliHitsArray(bytes, p + 1, end, dstHits)
+			} else if try KeyEquals(bytes, ksp, b"totalHits") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					hasTotalHits = true
+					totalHits = v
+				}
+				p = r.nextPos
+			} else if try KeyEquals(bytes, ksp, b"estimatedTotalHits") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					hasEstTotal = true
+					estTotal = v
+				}
+				p = r.nextPos
+			} else if try KeyEquals(bytes, ksp, b"processingTimeMs") {
+				let r = try ScanOptI64Value(bytes, p + 1, end, 1)
+				if let .Some(v) = r.val {
+					tookMs = v
+				}
+				p = r.nextPos
+			} else {
+				p = try SkipJsonValue(bytes, p + 1, end, 1)
+			}
+			p = SkipJsonWs(bytes, p, end)
+			if p >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated root object"))
+			}
+			if bytes[p] == b'}' {
+				p += 1
+				break
+			}
+			if bytes[p] != b',' {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: expected ',' or '}'"))
+			}
+			p = SkipJsonWs(bytes, p + 1, end)
+		}
+	}
+	p = SkipJsonWs(bytes, p, end)
+	if p != end {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: trailing characters"))
+	}
+	if !hasHits {
+		return .Err(SearchError.New(.Parse, "Meilisearch search response missing 'hits' array"))
+	}
+	let total = if hasTotalHits {
+		totalHits
+	} else if hasEstTotal {
+		estTotal
+	} else {
+		dstHits.Len()
+	}
+	.Ok(SearchResult{ hits: dstHits; total: total; tookMs: tookMs })
+}

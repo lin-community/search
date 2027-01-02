@@ -1,0 +1,190 @@
+//! RFC 8259 string/number decoding and key comparison built on `json_scan.lin`.
+
+import std.strings
+
+struct StrSpan {
+	start: I64
+	end: I64
+	nextPos: I64
+	hasEscape: Bool
+}
+
+struct NumSpan {
+	start: I64
+	end: I64
+	isFloat: Bool
+}
+
+fun ScanJsonString(bytes: Slice[U8], pos: I64, end: I64) -> StrSpan ! SearchError {
+	let fastEnd = ScanPlainJsonStringEnd(bytes, pos, end)
+	if fastEnd >= 0 {
+		return .Ok(StrSpan{
+			start: pos + 1
+			end: fastEnd
+			nextPos: fastEnd + 1
+			hasEscape: false
+		})
+	}
+	if pos >= end || bytes[pos] != b'"' {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: expected string"))
+	}
+	let contentStart = pos + 1
+	var p = contentStart
+	var hasEscape = false
+	for p < end {
+		p = FindJsonEscapeOrQuote(bytes, p, end)
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated string"))
+		}
+		let b = bytes[p]
+		if b == b'"' {
+			return .Ok(StrSpan{
+				start: contentStart
+				end: p
+				nextPos: p + 1
+				hasEscape: hasEscape
+			})
+		}
+		if b < 0x20u8 {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unescaped control character in string"))
+		}
+		hasEscape = true
+		p += 1
+		if p >= end {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: unterminated escape sequence"))
+		}
+		let esc = bytes[p]
+		if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' ||
+				esc == b'n' || esc == b'r' || esc == b't' {
+			p += 1
+		} else if esc == b'u' {
+			if p + 4 >= end {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: truncated \\u escape"))
+			}
+			if HexVal(bytes[p + 1]) < 0 || HexVal(bytes[p + 2]) < 0 ||
+					HexVal(bytes[p + 3]) < 0 || HexVal(bytes[p + 4]) < 0 {
+				return .Err(SearchError.New(.Parse, "invalid JSON response: invalid hex digit in \\u escape"))
+			}
+			p += 5
+		} else {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: invalid escape character"))
+		}
+	}
+	.Err(SearchError.New(.Parse, "invalid JSON response: unterminated string"))
+}
+
+fun AppendUtf8CodePoint(var sb: StringBuilder, cp: I64) {
+	if cp <= 0x7F {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF {
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else if cp <= 0xFFFF {
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else {
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	}
+}
+
+fun DecodeUnicodeEscape(var sb: StringBuilder, bytes: Slice[U8], pos: I64, end: I64) -> I64 ! SearchError {
+	let u1 = (HexVal(bytes[pos + 1]) << 12) | (HexVal(bytes[pos + 2]) << 8) |
+		(HexVal(bytes[pos + 3]) << 4) | HexVal(bytes[pos + 4])
+	let next = pos + 5
+	if u1 >= 0xD800 && u1 <= 0xDBFF {
+		if next + 5 < end && bytes[next] == b'\\' && bytes[next + 1] == b'u' {
+			let u2 = (HexVal(bytes[next + 2]) << 12) | (HexVal(bytes[next + 3]) << 8) |
+				(HexVal(bytes[next + 4]) << 4) | HexVal(bytes[next + 5])
+			if u2 >= 0xDC00 && u2 <= 0xDFFF {
+				let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+				AppendUtf8CodePoint(var sb, cp)
+				return .Ok(next + 6)
+			}
+		}
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unpaired high surrogate"))
+	}
+	if u1 >= 0xDC00 && u1 <= 0xDFFF {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: unpaired low surrogate"))
+	}
+	AppendUtf8CodePoint(var sb, u1)
+	.Ok(next)
+}
+
+fun DecodeJsonStrSpan(bytes: Slice[U8], sp: StrSpan) -> String ! SearchError {
+	if !sp.hasEscape {
+		return .Ok(String.FromBytes(bytes[sp.start..sp.end]))
+	}
+	var sb = StringBuilder.WithCapacity(sp.end - sp.start)
+	var i = sp.start
+	for i < sp.end {
+		let b = bytes[i]
+		if b != b'\\' {
+			sb.AppendByte(b)
+			i += 1
+			continue
+		}
+		i += 1
+		let esc = bytes[i]
+		if esc == b'"' {
+			sb.AppendByte(b'"')
+			i += 1
+		} else if esc == b'\\' {
+			sb.AppendByte(b'\\')
+			i += 1
+		} else if esc == b'/' {
+			sb.AppendByte(b'/')
+			i += 1
+		} else if esc == b'b' {
+			sb.AppendByte(0x08u8)
+			i += 1
+		} else if esc == b'f' {
+			sb.AppendByte(0x0Cu8)
+			i += 1
+		} else if esc == b'n' {
+			sb.AppendByte(b'\n')
+			i += 1
+		} else if esc == b'r' {
+			sb.AppendByte(b'\r')
+			i += 1
+		} else if esc == b't' {
+			sb.AppendByte(b'\t')
+			i += 1
+		} else if esc == b'u' {
+			i = try DecodeUnicodeEscape(var sb, bytes, i, sp.end)
+		} else {
+			return .Err(SearchError.New(.Parse, "invalid JSON response: invalid escape"))
+		}
+	}
+	.Ok(sb.Build())
+}
+
+fun ScanJsonNumber(bytes: Slice[U8], pos: I64, end: I64) -> NumSpan ! SearchError {
+	let numEnd = ScanJsonNumberEnd(bytes, pos, end)
+	if numEnd < 0 {
+		return .Err(SearchError.New(.Parse, "invalid JSON response: malformed number"))
+	}
+	var isFloat = false
+	var i = pos
+	for i < numEnd {
+		let b = bytes[i]
+		if b == b'.' || b == b'e' || b == b'E' {
+			isFloat = true
+			break
+		}
+		i += 1
+	}
+	.Ok(NumSpan{ start: pos; end: numEnd; isFloat: isFloat })
+}
+
+@Inline
+fun KeyEquals(bytes: Slice[U8], sp: StrSpan, lit: Slice[U8]) -> Bool ! SearchError {
+	if !sp.hasEscape {
+		return .Ok(SpanEqualsBytes(bytes, sp.start, sp.end, lit))
+	}
+	let decoded = try DecodeJsonStrSpan(bytes, sp)
+	.Ok(decoded.Bytes() == lit)
+}
